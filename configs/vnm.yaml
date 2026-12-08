@@ -58,6 +58,10 @@ lists:
   # see the exit's address, not the node's.
   - name: ip_detect
     domain: ["geosite:category-ip-geo-detect"]
+  # APIs that serve by the location of the address (Google Cloud Code, used by
+  # Antigravity): they see the exit's address, not the node's.
+  - name: ai_warp
+    suffix: [cloudcode-pa.googleapis.com, daily-cloudcode-pa.googleapis.com]
 
   # Sources the guard refuses (docs/vpn-node-manager-guard-tz.md): the
   # traffic-guard lists. They publish no .sha256sum, so every copy must parse
@@ -79,7 +83,7 @@ lists:
     bounds: { min: 2000, max: 50000, max_change: 0.3 }
 
 policy:
-  - lists: [ru_ip, ru_domain, ru_suffix, ip_detect]
+  - lists: [ru_ip, ru_domain, ru_suffix, ip_detect, ai_warp]
     action: exit:warp
     fallback: block
 
