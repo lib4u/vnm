@@ -27,28 +27,18 @@ func (f *Firewall) Live(ctx context.Context, addr netip.Addr) (inspect.Live, err
 		if set == nil {
 			continue
 		}
-		switch planned, isList := strings.CutPrefix(set.Name, listPrefix); {
-		case isList:
-			held, err := holds(set.Elem, addr)
-			if err != nil {
-				return inspect.Live{}, fmt.Errorf("set %s: %w", set.Name, err)
-			}
-			live.Holding[planned] = held
-		case set.Name == setDeadExits:
-			marks, err := numbers(set.Elem)
-			if err != nil {
-				return inspect.Live{}, fmt.Errorf("set %s: %w", set.Name, err)
-			}
-			live.Health.DeadSlots = slotsOf(marks)
-		case set.Name == setDNSPorts:
-			ports, err := numbers(set.Elem)
-			if err != nil {
-				return inspect.Live{}, fmt.Errorf("set %s: %w", set.Name, err)
-			}
-			for _, p := range ports {
-				live.Health.ResolverUp = live.Health.ResolverUp || p == dnsPort
-			}
+		planned, isList := strings.CutPrefix(set.Name, listPrefix)
+		if !isList {
+			continue
 		}
+		held, err := holds(set.Elem, addr)
+		if err != nil {
+			return inspect.Live{}, fmt.Errorf("set %s: %w", set.Name, err)
+		}
+		live.Holding[planned] = held
+	}
+	if live.Health, _, err = f.Health(ctx); err != nil {
+		return inspect.Live{}, err
 	}
 	return live, nil
 }
@@ -112,18 +102,6 @@ func lastAddr(p netip.Prefix) netip.Addr {
 }
 
 // numbers reads the elements of a set of integers — marks or ports.
-func numbers(elems []json.RawMessage) ([]uint64, error) {
-	out := make([]uint64, 0, len(elems))
-	for _, raw := range elems {
-		var n uint64
-		if err := json.Unmarshal(raw, &n); err != nil {
-			return nil, fmt.Errorf("element %s is not a number: %w", raw, err)
-		}
-		out = append(out, n)
-	}
-	return out, nil
-}
-
 // slotsOf maps exit marks back to their slots.
 func slotsOf(marks []uint64) []int {
 	var slots []int

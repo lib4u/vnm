@@ -38,6 +38,7 @@ func (a *Agent) converge(ctx context.Context, statuses []exits.Status) error {
 			break
 		}
 		a.trusted = true
+		a.checkHealth(ctx)
 		if !a.healthSynced || !desired.Health.Equal(a.applied.Health) {
 			err = a.setHealth(ctx, desired.Health)
 		}

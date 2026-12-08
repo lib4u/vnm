@@ -24,6 +24,8 @@ type kernel struct {
 	routes []netstate.Route
 	table  *netstate.State // nil: no table
 	dead   []int
+	// resolverUp is what the health sets say of the resolver.
+	resolverUp bool
 
 	ops []string
 	// failOn makes the named operation fail once.
@@ -61,7 +63,7 @@ func (k *kernel) Apply(_ context.Context, s netstate.State) error {
 		return err
 	}
 	k.table = &s
-	k.dead = slices.Clone(s.Health.DeadSlots)
+	k.dead, k.resolverUp = slices.Clone(s.Health.DeadSlots), s.Health.ResolverUp
 	k.checkInvariant()
 	return nil
 }
@@ -70,8 +72,15 @@ func (k *kernel) SetHealth(_ context.Context, h netstate.Health) error {
 	if err := k.record("health"); err != nil {
 		return err
 	}
-	k.dead = slices.Clone(h.DeadSlots)
+	k.dead, k.resolverUp = slices.Clone(h.DeadSlots), h.ResolverUp
 	return nil
+}
+
+func (k *kernel) Health(context.Context) (netstate.Health, bool, error) {
+	if err := k.record("health read"); err != nil {
+		return netstate.Health{}, false, err
+	}
+	return netstate.Health{DeadSlots: slices.Clone(k.dead), ResolverUp: k.resolverUp}, true, nil
 }
 
 func (k *kernel) Remove(context.Context) error {

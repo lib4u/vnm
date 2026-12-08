@@ -3,6 +3,7 @@ package agent_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/netip"
@@ -29,9 +30,11 @@ type configSource struct {
 func (c *configSource) Load() (policy.Config, string, error) { return c.cfg, c.version, c.err }
 
 type kernel struct {
-	applies     []netstate.State
-	health      []netstate.Health
-	verifyErr   error
+	applies   []netstate.State
+	health    []netstate.Health
+	verifyErr error
+	// healthErr is what VerifyHealth returns, once.
+	healthErr   error
 	applyErr    error
 	countersErr error
 }
@@ -44,6 +47,11 @@ func (k *kernel) Apply(_ context.Context, s netstate.State) error {
 	return nil
 }
 func (k *kernel) Verify(context.Context, netstate.State) error { return k.verifyErr }
+func (k *kernel) VerifyHealth(context.Context, netstate.Health) error {
+	err := k.healthErr
+	k.healthErr = nil
+	return err
+}
 func (k *kernel) SetHealth(_ context.Context, h netstate.Health) error {
 	k.health = append(k.health, h)
 	return nil
@@ -322,6 +330,37 @@ func TestDriftIsRepaired(t *testing.T) {
 	r.pass()
 	if len(r.kernel.applies) != 2 || r.metrics.last.Drift != 1 {
 		t.Fatalf("applies %d, drift %d", len(r.kernel.applies), r.metrics.last.Drift)
+	}
+}
+
+// A dead exit the kernel still holds while the agent applied it healthy — the
+// node of 04.12.2026 after a reboot — is rewritten on the next pass, without
+// replacing the table, and counted as drift.
+func TestDivergedHealthIsRewritten(t *testing.T) {
+	r := newRig()
+	r.pass()
+	r.kernel.healthErr = fmt.Errorf("%w: health {DeadSlots:[0]}", apply.ErrDiverged)
+	r.pass()
+	if len(r.kernel.applies) != 1 || r.metrics.last.Drift != 1 {
+		t.Fatalf("applies %d, drift %d", len(r.kernel.applies), r.metrics.last.Drift)
+	}
+	if len(r.kernel.health) != 1 || len(r.kernel.health[0].DeadSlots) != 0 {
+		t.Fatalf("health = %+v, want the live exit rewritten once", r.kernel.health)
+	}
+	r.pass()
+	if len(r.kernel.health) != 1 {
+		t.Fatalf("held health rewritten again: %+v", r.kernel.health)
+	}
+}
+
+// Health sets that cannot be read are rewritten too, but that is no drift.
+func TestUnreadHealthIsRewritten(t *testing.T) {
+	r := newRig()
+	r.pass()
+	r.kernel.healthErr = errors.New("netlink: no buffer space")
+	r.pass()
+	if len(r.kernel.health) != 1 || r.metrics.last.Drift != 0 {
+		t.Fatalf("health %+v, drift %d", r.kernel.health, r.metrics.last.Drift)
 	}
 }
 

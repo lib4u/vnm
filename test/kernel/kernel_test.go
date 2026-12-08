@@ -356,6 +356,80 @@ func TestLiveReadsMembershipAndHealth(t *testing.T) {
 	}
 }
 
+// Health is read back over netlink exactly as SetHealth wrote it, and what no
+// SetHealth writes is reported inconsistent.
+func TestHealthReadBack(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	if err := r.applier.Apply(ctx, desired(t)); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []netstate.Health{
+		{DeadSlots: []int{0}, ResolverUp: true},
+		{DeadSlots: []int{0}},
+		{ResolverUp: true},
+		{},
+	} {
+		if err := r.applier.SetHealth(ctx, h); err != nil {
+			t.Fatal(err)
+		}
+		got, ok, err := r.fw.Health(ctx)
+		if err != nil || !ok || !got.Equal(h) {
+			t.Fatalf("read %+v ok=%t err=%v, wrote %+v", got, ok, err, h)
+		}
+		if err := r.applier.VerifyHealth(ctx, h); err != nil {
+			t.Fatalf("VerifyHealth(%+v): %v", h, err)
+		}
+	}
+
+	// The resolver down: IPv4 failed over. Redirecting DNS as well contradicts it.
+	r.sh(t, "nft add element inet vnm dns_ports { 53 }")
+	if _, ok, err := r.fw.Health(ctx); err != nil || ok {
+		t.Fatalf("DNS redirected while failed over: ok=%t err=%v", ok, err)
+	}
+	if err := r.applier.SetHealth(ctx, netstate.Health{ResolverUp: true}); err != nil {
+		t.Fatal(err)
+	}
+	r.sh(t, "nft add element inet vnm dead_exits { 0x00000001 }")
+	if _, ok, err := r.fw.Health(ctx); err != nil || ok {
+		t.Fatalf("a mark of no exit slot: ok=%t err=%v", ok, err)
+	}
+	r.sh(t, "nft flush set inet vnm dead_exits && nft add element inet vnm dead_exits { 0x0000ca6c }")
+	if err := r.applier.VerifyHealth(ctx, netstate.Health{ResolverUp: true}); !errors.Is(err, apply.ErrDiverged) {
+		t.Fatalf("dead exit left in the kernel: %v, want ErrDiverged", err)
+	}
+}
+
+// The order the agent takes after a reboot: the boot state with every exit
+// dead, full applies while the exit has not proven itself, then the exit
+// healthy — the dead set must end empty.
+func TestBootThenHealthyExitClearsDeadSet(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	want := desired(t)
+	if err := r.applier.Apply(ctx, want); err != nil {
+		t.Fatal(err)
+	}
+	r.sh(t, "nft delete table inet vnm && ip rule del priority 1000 && ip rule del priority 1001 && ip link del warp")
+	if err := r.applier.Restore(ctx); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	r.sh(t, "ip link add warp type dummy && ip link set warp up")
+	waiting := want
+	waiting.Health = netstate.Health{DeadSlots: []int{0}, ResolverUp: true}
+	for range 3 {
+		if err := r.applier.Apply(ctx, waiting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.applier.SetHealth(ctx, want.Health); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.applier.VerifyHealth(ctx, want.Health); err != nil {
+		t.Fatalf("after the exit came up: %v\n%s", err, r.sh(t, "nft list set inet vnm dead_exits"))
+	}
+}
+
 // Switching the egress off leaves the guard: the exit rules and every chain
 // that touches a mark go, the guard's chain stays.
 func TestEgressOffKeepsGuard(t *testing.T) {

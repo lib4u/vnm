@@ -22,6 +22,9 @@ type Kernel interface {
 	Apply(ctx context.Context, s netstate.State) error
 	Verify(ctx context.Context, s netstate.State) error
 	SetHealth(ctx context.Context, h netstate.Health) error
+	// VerifyHealth checks that the kernel holds the health; a difference
+	// wraps apply.ErrDiverged.
+	VerifyHealth(ctx context.Context, h netstate.Health) error
 }
 
 // Store holds the last state applied and verified.

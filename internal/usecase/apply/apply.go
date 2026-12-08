@@ -31,6 +31,9 @@ type Firewall interface {
 	Apply(ctx context.Context, s netstate.State) error
 	// SetHealth applies the health, touching nothing else.
 	SetHealth(ctx context.Context, h netstate.Health) error
+	// Health reads the health the kernel holds; ok is false when its sets
+	// hold what no SetHealth leaves behind.
+	Health(ctx context.Context) (h netstate.Health, ok bool, err error)
 	// Remove deletes the agent's table. An absent table is not an error.
 	Remove(ctx context.Context) error
 	// Present reports whether the agent's table exists.
@@ -132,6 +135,20 @@ func FailClosed(s netstate.State) netstate.Health {
 func (a *Applier) SetHealth(ctx context.Context, h netstate.Health) error {
 	if err := a.fw.SetHealth(ctx, h); err != nil {
 		return fmt.Errorf("set health: %w", err)
+	}
+	return nil
+}
+
+// VerifyHealth checks that the kernel holds the health h. The health sets
+// belong to the agent alone, so any difference is drift — and a dead exit
+// left behind in them refuses its traffic while the exit is up.
+func (a *Applier) VerifyHealth(ctx context.Context, h netstate.Health) error {
+	got, ok, err := a.fw.Health(ctx)
+	if err != nil {
+		return fmt.Errorf("verify health: %w", err)
+	}
+	if !ok || !got.Equal(h) {
+		return fmt.Errorf("%w: health %+v (consistent %t), want %+v", ErrDiverged, got, ok, h)
 	}
 	return nil
 }

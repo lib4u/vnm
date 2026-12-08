@@ -220,3 +220,23 @@ func TestRestoreWithoutLastGoodDoesNothing(t *testing.T) {
 		t.Fatalf("ops = %v", k.ops)
 	}
 }
+
+func TestVerifyHealth(t *testing.T) {
+	k, _, a := setup(t)
+	ctx := context.Background()
+	if err := a.Apply(ctx, desired(t)); err != nil {
+		t.Fatal(err)
+	}
+	held := netstate.Health{ResolverUp: true}
+	if err := a.VerifyHealth(ctx, held); err != nil {
+		t.Fatalf("held health: %v", err)
+	}
+	k.dead = []int{0}
+	if err := a.VerifyHealth(ctx, held); !errors.Is(err, apply.ErrDiverged) {
+		t.Fatalf("dead exit left in the kernel: %v, want ErrDiverged", err)
+	}
+	k.failOn = "health read"
+	if err := a.VerifyHealth(ctx, held); err == nil || errors.Is(err, apply.ErrDiverged) {
+		t.Fatalf("read failure: %v, want an error that is no divergence", err)
+	}
+}
