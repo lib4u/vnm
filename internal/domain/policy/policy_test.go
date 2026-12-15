@@ -2,6 +2,7 @@ package policy_test
 
 import (
 	"errors"
+	"net/netip"
 	"net/url"
 	"reflect"
 	"strings"
@@ -56,6 +57,13 @@ func TestValidateRejects(t *testing.T) {
 		{"zero max change", func(c *policy.Config) { c.Lists[0].Bounds.MaxChange = 0 }, "bounds"},
 		{"domain lists without upstreams", func(c *policy.Config) { c.DNS.Upstreams = nil }, "at least one upstream"},
 		{"resolver on port 53", func(c *policy.Config) { c.DNS.Port = 53 }, "53 belongs to the host"},
+		{"refusal without domain lists", func(c *policy.Config) {
+			c.DNS.RefuseEncrypted = true
+			c.Rules[0].Lists = []string{"ru_ip"}
+		}, "refuse_encrypted needs domain lists"},
+		{"invalid doh resolver", func(c *policy.Config) {
+			c.DNS.RefuseEncrypted, c.DNS.DoHResolvers = true, []netip.Addr{{}}
+		}, "doh resolver invalid IP is not valid"},
 		{"health url without host", func(c *policy.Config) { c.Exits[0].Health.URL, _ = url.Parse("https:warp") }, "must be https with a host"},
 		{"plain http health url", func(c *policy.Config) { c.Exits[0].Health.URL, _ = url.Parse("http://www.cloudflare.com/") }, "must be https with a host"},
 		{"guard without mode", func(c *policy.Config) { c.Guard.Mode = policy.ModeUnknown }, "guard: mode is not set"},
@@ -100,6 +108,75 @@ func TestValidateRejects(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := testsupport.Policy()
+			tt.mutate(&cfg)
+			err := cfg.Validate()
+			if !errors.Is(err, policy.ErrInvalid) {
+				t.Fatalf("want policy.ErrInvalid, got %v", err)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error %q does not mention %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestValidProxyConfigPasses(t *testing.T) {
+	cfg := testsupport.Policy()
+	testsupport.WithProxyExit(&cfg)
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	cfg.Rules[1].Fallback, cfg.Rules[1].FallbackExit = policy.ActionBlock, ""
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("proxy exit falling back to block: %v", err)
+	}
+}
+
+// A proxy exit has no interface and falls back to a tunnel exit or block —
+// never direct, never another proxy exit (invariant I-2).
+func TestValidateRejectsProxy(t *testing.T) {
+	proxy := func(c *policy.Config) *policy.Exit { return &c.Exits[1] }
+	tests := []struct {
+		name   string
+		mutate func(*policy.Config)
+		want   string
+	}{
+		{"no proxy settings", func(c *policy.Config) { proxy(c).Proxy = nil }, "proxy listen and upstream_file are required"},
+		{"privileged port", func(c *policy.Config) { proxy(c).Proxy.Listen = 80 }, "listen port 80 must be 1024 or above"},
+		{"resolver port", func(c *policy.Config) { proxy(c).Proxy.Listen = c.DNS.Port }, "is the resolver's"},
+		{"relative upstream file", func(c *policy.Config) { proxy(c).Proxy.UpstreamFile = "upstream" }, "upstream_file must be an absolute path"},
+		{"proxy with an interface", func(c *policy.Config) { proxy(c).Iface = "wg9" }, "has no iface, conf, endpoints or renew"},
+		{"tunnel with proxy settings", func(c *policy.Config) {
+			c.Exits[0].Proxy = &policy.ProxyExit{Listen: 12081, UpstreamFile: "/x"}
+		}, "proxy settings belong to proxy exits"},
+		{"two proxies on one port", func(c *policy.Config) {
+			second := *proxy(c)
+			second.Name, second.Slot = "aiproxy2", 2
+			c.Exits = append(c.Exits, second)
+		}, "listen port 12080 is taken"},
+		{"proxy falls back to direct", func(c *policy.Config) {
+			c.Rules[1].Fallback, c.Rules[1].FallbackExit = policy.ActionDirect, ""
+		}, "fallback block or exit:<tunnel>"},
+		{"proxy falls back to itself", func(c *policy.Config) { c.Rules[1].FallbackExit = "aiproxy" }, "is a proxy exit"},
+		{"proxy falls back to nothing", func(c *policy.Config) { c.Rules[1].FallbackExit = "tor" }, `fallback exit "tor" is not defined`},
+		{"tunnel falls back to an exit", func(c *policy.Config) {
+			c.Rules[0].Fallback, c.Rules[0].FallbackExit = policy.ActionExit, "aiproxy"
+		}, "only a proxy exit falls back to another exit"},
+		{"proxy exit with two fallbacks", func(c *policy.Config) {
+			c.Lists = append(c.Lists, policy.List{Name: "ai2", Suffix: []string{"labs.example.test"}, Bounds: policy.DefaultBounds})
+			c.Rules = append(c.Rules, policy.Rule{Lists: []string{"ai2"}, Action: policy.Action{Kind: policy.ActionExit, Exit: "aiproxy"}, Fallback: policy.ActionBlock})
+		}, `exit "aiproxy" has another fallback in an earlier rule`},
+		{"proxy takes an address list", func(c *policy.Config) {
+			c.Rules[1].Lists = append(c.Rules[1].Lists, "scanners")
+		}, `list "scanners" has addresses — a proxy exit takes domain lists only`},
+		{"block names a fallback exit", func(c *policy.Config) {
+			c.Rules[1].Fallback = policy.ActionBlock
+		}, "fallback block names no exit"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testsupport.Policy()
+			testsupport.WithProxyExit(&cfg)
 			tt.mutate(&cfg)
 			err := cfg.Validate()
 			if !errors.Is(err, policy.ErrInvalid) {

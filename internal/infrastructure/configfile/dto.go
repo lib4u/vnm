@@ -49,8 +49,10 @@ type guardRuleDTO struct {
 }
 
 type dnsDTO struct {
-	Port      uint16   `yaml:"port"`
-	Upstreams []string `yaml:"upstreams"`
+	Port            uint16   `yaml:"port"`
+	Upstreams       []string `yaml:"upstreams"`
+	RefuseEncrypted bool     `yaml:"refuse_encrypted"`
+	DoHResolvers    []string `yaml:"doh_resolvers"`
 }
 
 type geoDTO struct {
@@ -59,13 +61,18 @@ type geoDTO struct {
 }
 
 type exitDTO struct {
-	Name      string    `yaml:"name"`
-	Slot      int       `yaml:"slot"`
-	Iface     string    `yaml:"iface"`
-	Conf      string    `yaml:"conf"`
-	Endpoints []string  `yaml:"endpoints"`
-	Health    healthDTO `yaml:"health"`
-	Renew     *renewDTO `yaml:"renew"`
+	Name string `yaml:"name"`
+	// Kind is tunnel (the default) or proxy.
+	Kind string `yaml:"kind"`
+	Slot int    `yaml:"slot"`
+	// Listen and UpstreamFile are a proxy exit's.
+	Listen       uint16    `yaml:"listen"`
+	UpstreamFile string    `yaml:"upstream_file"`
+	Iface        string    `yaml:"iface"`
+	Conf         string    `yaml:"conf"`
+	Endpoints    []string  `yaml:"endpoints"`
+	Health       healthDTO `yaml:"health"`
+	Renew        *renewDTO `yaml:"renew"`
 }
 
 type renewDTO struct {

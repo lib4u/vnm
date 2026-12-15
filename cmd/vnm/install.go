@@ -147,8 +147,20 @@ func runInstall(ctx context.Context, args []string) error {
 		fmt.Printf("resolver: port %d allowed in %s (the uplink stays shut by the vnm table)\n", cfg.DNS.Port, fw)
 	}
 	var ifaces []string
-	for _, e := range cfg.Exits {
+	for _, e := range cfg.Tunnels() {
 		ifaces = append(ifaces, e.Iface)
+	}
+	for _, e := range cfg.Exits {
+		if !e.IsProxy() || e.Proxy == nil {
+			continue
+		}
+		fw, err := in.AllowProxyPort(ctx, e.Proxy.Listen)
+		if err != nil {
+			return fmt.Errorf("proxy exit %s: %w", e.Name, err)
+		}
+		if fw != "" {
+			fmt.Printf("proxy exit %s: port %d allowed in %s (the uplink stays shut by the vnm table)\n", e.Name, e.Proxy.Listen, fw)
+		}
 	}
 	if fw, err := in.AllowExitForwarding(ctx, ifaces); err != nil {
 		return fmt.Errorf("exits: %w", err)

@@ -328,6 +328,18 @@ func (in *Installer) SetupResolver(ctx context.Context, l Layout, port uint16) (
 	return fw, nil
 }
 
+// AllowProxyPort lets the connections the kernel redirects to a proxy exit
+// reach the agent's port through the host firewall: tunnel clients' arrive on
+// their interface. The uplinks are shut by the agent's own table. It returns
+// the firewall changed, "" when none is active.
+func (in *Installer) AllowProxyPort(ctx context.Context, port uint16) (string, error) {
+	fw, err := in.host.AllowPort(ctx, port, "vnm proxy exit: connections redirected from downstream")
+	if err != nil {
+		return fw, fmt.Errorf("open port %d in %s: %w", port, fw, err)
+	}
+	return fw, nil
+}
+
 // AllowExitForwarding lets tunnel clients' traffic out through each exit's
 // interface in the host firewall: firewalld forwards only to interfaces of a
 // zone and rejects the rest, which clients see as "unreachable" for every

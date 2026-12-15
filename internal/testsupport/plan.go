@@ -2,6 +2,7 @@ package testsupport
 
 import (
 	"net/netip"
+	"slices"
 	"testing"
 
 	"github.com/lib4u/vnm/internal/domain/netstate"
@@ -31,4 +32,14 @@ func MustPlan(t testing.TB, in planner.Input) netstate.State {
 		t.Fatalf("Plan: %v", err)
 	}
 	return s
+}
+
+// ProxyPlanInput is PlanInput with the policy's proxy exit (WithProxyExit),
+// healthy.
+func ProxyPlanInput() planner.Input {
+	in := PlanInput()
+	WithProxyExit(&in.Policy)
+	in.Domains["ai"] = slices.Clone(AIDomains)
+	in.Exits["aiproxy"] = planner.ExitStatus{Present: true, Healthy: true}
+	return in
 }

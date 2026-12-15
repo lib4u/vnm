@@ -23,6 +23,21 @@ geo:
 dns:
   port: 5353
   upstreams: ["1.1.1.1:53", "1.0.0.1:53"]
+  # A tunnel client's encrypted DNS (a phone's "Private DNS") goes past the
+  # resolver, and its listed domains would leave directly. Refused: DoT/DoQ on
+  # 853, DoH to these resolvers; the client falls back to plain DNS. A client
+  # whose encrypted DNS is set strictly (a Private DNS hostname) does not fall
+  # back and loses DNS: switched on per node.
+  refuse_encrypted: false
+  doh_resolvers: [
+    1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001, # Cloudflare
+    8.8.8.8, 8.8.4.4, 2001:4860:4860::8888, 2001:4860:4860::8844, # Google
+    9.9.9.9, 149.112.112.112, 2620:fe::fe, 2620:fe::9,            # Quad9
+    94.140.14.14, 94.140.15.15, 2a10:50c0::ad1:ff, 2a10:50c0::ad2:ff, # AdGuard
+    77.88.8.8, 77.88.8.1,                                          # Yandex
+    208.67.222.222, 208.67.220.220,                                # OpenDNS
+    194.242.2.2,                                                   # Mullvad
+  ]
 
 exits:
   - name: warp
@@ -44,6 +59,22 @@ exits:
       command: [/usr/local/bin/vnm, warp, reissue]
       after: 15m
       every: 1h
+  # A proxy exit relays TCP to an upstream HTTP proxy by the name the client
+  # sent (TLS server name, HTTP Host): an upstream reaching the internet over
+  # IPv6 only resolves it itself. Anything but TCP bound for it is refused, so
+  # QUIC falls back to TCP. Its rule falls back to block or to a tunnel exit:
+  #   - lists: [some_list]
+  #     action: exit:upstream
+  #     fallback: exit:warp
+  # The upstream file holds http://user:password@host:port, mode 600.
+  # - name: upstream
+  #   kind: proxy
+  #   slot: 1
+  #   listen: 12080 # shut on the uplinks; `vnm install` opens it downstream
+  #   upstream_file: /etc/vnm/exits/upstream/url
+  #   health:
+  #     url: https://www.gstatic.com/generate_204
+  #     expect: "^$"
 
 lists:
   - name: ru_ip
@@ -62,6 +93,9 @@ lists:
   # Antigravity): they see the exit's address, not the node's.
   - name: ai_warp
     suffix: [cloudcode-pa.googleapis.com, daily-cloudcode-pa.googleapis.com]
+  # Google Flow (labs.google): the same — served by the location of the address.
+  - name: ai_flow
+    suffix: [labs.google, labs.google.com, aisandbox-pa.googleapis.com]
 
   # Sources the guard refuses (docs/vpn-node-manager-guard-tz.md): the
   # traffic-guard lists. They publish no .sha256sum, so every copy must parse
@@ -83,7 +117,7 @@ lists:
     bounds: { min: 2000, max: 50000, max_change: 0.3 }
 
 policy:
-  - lists: [ru_ip, ru_domain, ru_suffix, ip_detect, ai_warp]
+  - lists: [ru_ip, ru_domain, ru_suffix, ip_detect, ai_warp, ai_flow]
     action: exit:warp
     fallback: block
 

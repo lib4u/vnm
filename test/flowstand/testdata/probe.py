@@ -7,6 +7,7 @@ so a reply arriving from an unexpected address is dropped and shows up as a
 timeout instead of a false pass.
 
     probe.py serve <addr> <tcp-ports> <udp-ports>
+    probe.py relay <port>
     probe.py tcp <dst> <port> [--bind PORT] [--src ADDR] [--mark MARK] [--payload HEX]
     probe.py udp <dst> <port> [--bind PORT] [--src ADDR] [--mark MARK] [--payload HEX]
     probe.py hold <dst> <port> <flag-file>
@@ -17,6 +18,10 @@ tunnel client does, then connects to the answer.
 
 --payload sends the given bytes instead of "ping": the p2p scenarios send a
 BitTorrent signature, or a packet that only resembles one.
+
+relay stands in for the agent's proxy-exit relay: it listens on <port> and
+answers every connection the kernel redirects to it with
+"relay dst=<original destination>", read with SO_ORIGINAL_DST.
 
 Output of the client modes is one line: "src=<address>" or "err=<reason>".
 """
@@ -68,6 +73,27 @@ def serve(addr, tcp_ports, udp_ports):
         threading.Thread(target=serve_udp, args=(addr, p), daemon=True).start()
     while True:
         time.sleep(3600)
+
+
+SO_ORIGINAL_DST = 80
+
+
+def relay(port):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", port))
+    srv.listen(16)
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=answer_relayed, args=(conn,), daemon=True).start()
+
+
+def answer_relayed(conn):
+    with conn:
+        raw = conn.getsockopt(socket.SOL_IP, SO_ORIGINAL_DST, 16)
+        port, addr = struct.unpack(">H", raw[2:4])[0], socket.inet_ntoa(raw[4:8])
+        while conn.recv(64):
+            conn.sendall(f"relay dst={addr}:{port}\n".encode())
 
 
 def ports(arg):
@@ -143,6 +169,9 @@ def main(argv):
     mode = argv[1]
     if mode == "serve":
         serve(argv[2], argv[3], argv[4])
+        return
+    if mode == "relay":
+        relay(int(argv[2]))
         return
     try:
         if mode == "hold":

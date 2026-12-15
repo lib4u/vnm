@@ -242,11 +242,12 @@ func (dr *Doctor) resolverPort(ctx context.Context, port uint16, add adder) {
 	}
 }
 
-// exitForwarding checks that the host firewall forwards to every exit: firewalld
+// exitForwarding checks that the host firewall forwards to every tunnel exit
+// (a proxy exit's traffic is relayed by the agent, not forwarded): firewalld
 // rejects forwarding to an interface outside its zones, and tunnel clients then
 // find every destination sent through the exit unreachable.
 func (dr *Doctor) exitForwarding(ctx context.Context, cfg policy.Config, add adder) {
-	for _, e := range cfg.Exits {
+	for _, e := range cfg.Tunnels() {
 		fw, allowed, err := dr.d.Firewall.ForwardAllowedTo(ctx, e.Iface)
 		check := "exit " + e.Name + " forwarding"
 		switch {

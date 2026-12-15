@@ -25,6 +25,7 @@ import (
 	"github.com/lib4u/vnm/internal/infrastructure/ndpid"
 	"github.com/lib4u/vnm/internal/infrastructure/nftables"
 	"github.com/lib4u/vnm/internal/infrastructure/probe"
+	"github.com/lib4u/vnm/internal/infrastructure/proxyexit"
 	"github.com/lib4u/vnm/internal/infrastructure/renew"
 	"github.com/lib4u/vnm/internal/infrastructure/resolver"
 	"github.com/lib4u/vnm/internal/infrastructure/runner"
@@ -233,12 +234,14 @@ func (ps publishers) Publish(s agent.Snapshot) error {
 // Agent is the wired control loop and what must be closed with it.
 type Agent struct {
 	*agent.Agent
-	device *wgexit.Device
+	device  *wgexit.Device
+	proxies *proxyexit.Server
 }
 
-// Close releases the WireGuard control socket.
+// Close stops the proxy exits' relays and releases the WireGuard control
+// socket.
 func (a *Agent) Close() error {
-	return a.device.Close()
+	return errors.Join(a.proxies.Close(), a.device.Close())
 }
 
 // NewAgent wires the control loop.
@@ -253,14 +256,17 @@ func NewAgent(p Paths, log *slog.Logger, build string) (*Agent, error) {
 	}
 	cache := p.listCache()
 	router := iproute.NewRouter(run)
+	proxies := proxyexit.New()
 
 	loop := agent.New(agent.Deps{
-		Config:    configfile.NewSource(p.Config),
-		Kernel:    applier,
-		Store:     statefile.New(p.StateDir),
-		Build:     build,
-		Counters:  fw,
-		Exits:     exits.NewSupervisor(device, probe.New(), renew.New(runner.System{Timeout: renewTimeout}), time.Now),
+		Config:   configfile.NewSource(p.Config),
+		Kernel:   applier,
+		Store:    statefile.New(p.StateDir),
+		Build:    build,
+		Counters: fw,
+		Exits: exits.NewSupervisor(device, probe.New(), proxyexit.NewProber(nil, proxies),
+			renew.New(runner.System{Timeout: renewTimeout}), time.Now),
+		Proxies:   proxies,
 		Lists:     lists.NewResolver(cache),
 		Resolver:  resolver.New(p.Layout().ResolverConf(), run),
 		Refresher: p.listRemote(cache),
@@ -279,7 +285,7 @@ func NewAgent(p Paths, log *slog.Logger, build string) (*Agent, error) {
 		Log: log,
 		Now: time.Now,
 	})
-	return &Agent{Agent: loop, device: device}, nil
+	return &Agent{Agent: loop, device: device, proxies: proxies}, nil
 }
 
 // groupID is the numeric id of a group, or root's when it does not exist: the

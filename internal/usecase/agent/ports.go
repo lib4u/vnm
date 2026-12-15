@@ -160,15 +160,61 @@ type Snapshot struct {
 	PolicyApplied bool
 	// ListsCurrent is false while the lists in force are older than the local
 	// copies, because the copies did not resolve.
-	ListsCurrent  bool
-	Mode          policy.Mode
-	Exits         []exits.Status
-	Lists         map[string]ListStatus
-	Guard         GuardSnapshot
-	P2P           P2PSnapshot
-	Resolver      ResolverSnapshot
+	ListsCurrent bool
+	Mode         policy.Mode
+	Exits        []exits.Status
+	Lists        map[string]ListStatus
+	Guard        GuardSnapshot
+	P2P          P2PSnapshot
+	Resolver     ResolverSnapshot
+	// Proxies is what each proxy exit relayed, keyed by exit name.
+	Proxies       map[string]ProxyStats
 	Counters      map[string]uint64
 	ApplyErrors   uint64
 	Drift         uint64
 	LastReconcile time.Time
+}
+
+// Proxies runs the relays of the proxy exits (policy.ExitProxy) beside the
+// loop: the connections the kernel redirects to them are relayed to each
+// exit's upstream when they name a domain of its lists, and passed to its
+// fallback otherwise.
+type Proxies interface {
+	// Update makes the relays serve these routes — none stops them all. An
+	// exit whose upstream cannot be read keeps the upstream it had.
+	Update(routes []ProxyRoute) error
+	// Stats returns what each proxy exit relayed since the agent started,
+	// keyed by exit name.
+	Stats() map[string]ProxyStats
+}
+
+// ProxyRoute is what a proxy exit's relay needs.
+type ProxyRoute struct {
+	Exit policy.Exit
+	// Domains are the resolved domains of the lists its rules name: a
+	// connection whose name one of them covers goes to the upstream.
+	Domains []string
+	// Fallback is the socket mark a connection that names no such domain is
+	// passed on with — its fallback exit's, with the bypass bit; zero when
+	// it falls back to block, and the connection is refused. Google, like
+	// any CDN, serves many names on each address the lists resolve to: those
+	// leave the way they did before the proxy exit.
+	Fallback uint32
+}
+
+// ProxyStats is what a proxy exit relayed since the agent started.
+type ProxyStats struct {
+	// Connections counts the connections accepted, Active those open now.
+	Connections uint64
+	Active      uint64
+	// Relayed counts the connections sent to the upstream; Passed those
+	// passed to the fallback, which named no domain of the exit's lists.
+	Relayed uint64
+	Passed  uint64
+	// Failures counts the connections neither relayed nor passed, by reason.
+	Failures map[string]uint64
+	// BytesUp is what clients sent through the upstream, BytesDown what came
+	// back; what was passed to the fallback is not counted.
+	BytesUp   uint64
+	BytesDown uint64
 }

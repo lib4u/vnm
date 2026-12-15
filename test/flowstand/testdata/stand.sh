@@ -40,6 +40,10 @@ MGMT=192.0.2.200
 CONTAINER=10.77.0.2
 # The resolver a host or a client asks on its own.
 USUAL_DNS=1.1.1.1
+# An AI site: its domain's list goes to the proxy exit, whose relay listens
+# on PROXY_PORT; a foreign address otherwise.
+AI_SITE=203.0.113.80
+PROXY_PORT=12080
 # IPv6: the node's address, an RU site, a foreign site, a scanner.
 NODE6=2001:db8:1::100
 RU_SITE6=2001:db8:100::10
@@ -86,7 +90,7 @@ nsx inet ip addr add $RU_SITE/32 dev sites
 nsx inet ip addr add $FOREIGN/32 dev sites
 for a in $RU_SITE6 $FOREIGN6 $SCANNER6; do nsx inet ip addr add $a/128 dev sites nodad; done
 nsx inet ip addr add $MGMT/32 dev i-node
-for a in $RU_ON_FOREIGN $RU_ON_FOREIGN2 $RU_ON_FOREIGN3 $RU_ON_FOREIGN4 $DNS_UPSTREAM $USUAL_DNS $SCANNER; do nsx inet ip addr add $a/32 dev sites; done
+for a in $RU_ON_FOREIGN $RU_ON_FOREIGN2 $RU_ON_FOREIGN3 $RU_ON_FOREIGN4 $DNS_UPSTREAM $USUAL_DNS $SCANNER $AI_SITE; do nsx inet ip addr add $a/32 dev sites; done
 
 for ns in "" inet warp client ruc; do
 	for dev in $(${ns:+nsx $ns} ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1); do
@@ -126,7 +130,8 @@ nft add rule ip stand pre iifname up0 tcp dport 8080 dnat to $CONTAINER:9090
 serve() { "$@" >/dev/null 2>&1 & }
 serve $probe serve $NODE 22 8851,443
 serve nsx inet $probe serve $RU_SITE 80,443 80,443
-serve nsx inet $probe serve $FOREIGN 80,6881 80,443,6881
+serve nsx inet $probe serve $FOREIGN 80,443,853,6881 80,443,853,6881
+serve nsx inet $probe serve $USUAL_DNS 443 443
 serve nsx inet $probe serve $RU_ON_FOREIGN 80 80
 serve nsx inet $probe serve $RU_ON_FOREIGN2 80 80
 serve nsx inet $probe serve $RU_ON_FOREIGN3 80 80
@@ -136,13 +141,15 @@ serve nsx inet $probe serve $RU_SITE6 80 ""
 serve nsx inet $probe serve $FOREIGN6 80 ""
 serve $probe serve $NODE6 22 ""
 serve nsx client $probe serve $CONTAINER 9090 ""
+serve nsx inet $probe serve $AI_SITE 443,53 443,53
+serve $probe relay $PROXY_PORT
 # The upstream the node's resolver asks, and the resolver a host or a client
 # asks on its own: the same answers.
 serve nsx inet dnsmasq --no-daemon --pid-file= --no-resolv --no-hosts \
 	--listen-address=$DNS_UPSTREAM --listen-address=$USUAL_DNS --bind-interfaces \
 	--address=/twoip.ru/$RU_ON_FOREIGN --address=/twoip2.ru/$RU_ON_FOREIGN2 \
 	--address=/twoip3.ru/$RU_ON_FOREIGN3 --address=/twoip4.ru/$RU_ON_FOREIGN4 \
-	--address=/foreign.test/$FOREIGN
+	--address=/foreign.test/$FOREIGN --address=/gemini.example.test/$AI_SITE
 serve nsx ruc $probe serve $RU_CLIENT 9999 9999
 sleep 0.5
 
@@ -203,6 +210,37 @@ report D-4 nsx ruc $probe udp $NODE 5353
 # The host's own DNS takes the same way — the resolver's own upstream queries
 # excepted, or it would ask itself.
 report D-5 $probe resolve-tcp $USUAL_DNS twoip3.ru 80
+# Proxy exit: an AI domain resolved through the node is redirected to the
+# relay, from a tunnel client and from the node itself; anything but TCP is
+# refused; the relay's port is shut on the uplink.
+report PX-1 nsx client $probe resolve-tcp $USUAL_DNS gemini.example.test 443
+report PX-2 $probe resolve-tcp $USUAL_DNS gemini.example.test 443
+report PX-3 nsx client $probe udp $AI_SITE 443
+report PX-4 $probe udp $AI_SITE 443
+report PX-5 nsx inet $probe tcp $NODE $PROXY_PORT --src $FOREIGN
+report PX-6 nsx client $probe tcp $AI_SITE 443 --payload 16
+report PX-10 nsx client $probe tcp 10.77.0.1 $PROXY_PORT
+report PX-11 $probe tcp 127.0.0.1 $PROXY_PORT
+# Declared dead, it hands new connections to its fallback, the exit; with the
+# exit dead too they are refused.
+nft add element inet vnm dead_exits { 0x0000ca6d }
+report PX-7 nsx client $probe tcp $AI_SITE 443
+report PX-8 $probe tcp $AI_SITE 443
+nft add element inet vnm dead_exits { 0x0000ca6c }
+report PX-9 nsx client $probe tcp $AI_SITE 443
+nft -f "$dir/health-up.nft"
+
+# Encrypted DNS of a tunnel client goes past the resolver: DoT and DoQ on
+# 853, and DoH to a known resolver, are refused at once so it falls back to
+# plain DNS; other HTTPS and the node's own DoH are untouched.
+report ED-1 nsx client $probe tcp $FOREIGN 853
+report ED-2 nsx client $probe udp $FOREIGN 853
+report ED-3 nsx client $probe tcp $USUAL_DNS 443
+report ED-4 nsx client $probe udp $USUAL_DNS 443
+report ED-5 nsx client $probe tcp $FOREIGN 443
+report ED-6 $probe tcp $USUAL_DNS 443
+report ED-7 $probe tcp $FOREIGN 853
+
 # The resolver is gone, and the agent applies the health it then has: DNS goes
 # where it was sent, and IPv4 no list matched is failed over into the exit.
 kill "$resolver" 2>/dev/null || true # with the egress off it has nothing to serve and is gone
@@ -212,6 +250,10 @@ report D-6 $probe resolve-tcp $USUAL_DNS twoip4.ru 80
 report D-7 nsx client $probe resolve-tcp $USUAL_DNS foreign.test 80
 report D-8 $probe tcp $FOREIGN 80
 report D-8r nsx client $probe tcp $RU_SITE 80
+# DNS over TCP to the proxy exit's address while the resolver's redirect is
+# off: nothing redirects it, and it must be refused, never leave directly.
+report PX-12 nsx client $probe tcp $AI_SITE 53
+report PX-13 $probe tcp $AI_SITE 53
 # The exit dead as well: DNS still answers, every connection it would carry is
 # refused.
 nft -f "$dir/health-dead.nft"
@@ -266,6 +308,7 @@ echo "CNT-p2p $(counter p_utp_syn)"
 echo "CNT-decide $(counter r0_ru_ip_4)"
 echo "CNT-listen $(counter listen_bypass)"
 echo "CNT-guard $(counter g_scanners_4)"
+echo "CNT-encdns $(counter encrypted_dns)"
 
 [ "$mode" = enforce ] || exit 0
 

@@ -95,7 +95,7 @@ type resolver struct {
 }
 
 func (r *resolver) Domains(context.Context, policy.Config) (map[string][]string, error) {
-	return map[string][]string{"ru_suffix": {"ru", "xn--p1ai"}}, nil
+	return map[string][]string{"ru_suffix": {"ru", "xn--p1ai"}, "ai": slices.Clone(testsupport.AIDomains)}, nil
 }
 
 // dns records what the resolver was asked to serve.
@@ -239,6 +239,8 @@ type rig struct {
 	metrics *metrics
 	agent   *agent.Agent
 	now     time.Time
+	// mutate changes the agent's parts at build.
+	mutate func(*agent.Deps)
 }
 
 func newRig() *rig {
@@ -260,7 +262,7 @@ func newRig() *rig {
 
 // build starts the rig's agent anew as the given build, with the rig's parts.
 func (r *rig) build(version string) {
-	r.agent = agent.New(agent.Deps{
+	d := agent.Deps{
 		Build:  version,
 		Config: r.cfg, Kernel: r.kernel, Store: r.store, Counters: r.kernel, Exits: r.exits,
 		Lists: r.lists, Resolver: r.dns, Refresher: r.ref, Uplinks: host{}, Listening: host{},
@@ -270,7 +272,17 @@ func (r *rig) build(version string) {
 		Intervals: agent.Intervals{
 			Check: 5 * time.Millisecond, Refresh: time.Hour,
 		},
-	})
+	}
+	if r.mutate != nil {
+		r.mutate(&d)
+	}
+	r.agent = agent.New(d)
+}
+
+// buildWith starts the rig's agent anew with its parts changed by mutate.
+func (r *rig) buildWith(mutate func(*agent.Deps)) {
+	r.mutate = mutate
+	r.build("v1")
 }
 
 // run runs the loop until cond holds or a second passes.

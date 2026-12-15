@@ -35,11 +35,17 @@ type Check struct {
 	// ProbeOK means the probe URL answered through the exit with the expected
 	// body.
 	ProbeOK bool
+	// ProbeOnly means the exit has no tunnel whose link and handshake could
+	// be read — a proxy exit: the probe alone decides.
+	ProbeOnly bool
 }
 
 // Passed reports whether every sign of life is present. A fresh handshake with
 // a failing probe is a failure: a tunnel without internet is a dead tunnel.
 func (c Check) Passed() bool {
+	if c.ProbeOnly {
+		return c.ProbeOK
+	}
 	fresh := c.HandshakeAge > 0 && c.HandshakeAge <= MaxHandshakeAge
 	return c.LinkUp && fresh && c.ProbeOK
 }

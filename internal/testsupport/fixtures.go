@@ -93,3 +93,34 @@ func Policy() policy.Config {
 		},
 	}
 }
+
+// AISite is a destination of the fixture "ai" list, whose rule sends it to the
+// proxy exit; a foreign address.
+var AISite = netip.MustParseAddr("203.0.113.80")
+
+// AIDomains are the zones of the fixture "ai" list, and so its resolved
+// domains.
+var AIDomains = []string{"gemini.example.test"}
+
+// ProxyListen is the fixture proxy exit's local port.
+const ProxyListen = 12080
+
+// WithProxyExit adds to a policy a proxy exit "aiproxy" in slot 1 and an "ai"
+// list sent to it by a last rule, falling back to the "warp" exit.
+func WithProxyExit(cfg *policy.Config) {
+	health, _ := url.Parse("https://www.gstatic.com/generate_204")
+	cfg.Exits = append(cfg.Exits, policy.Exit{
+		Name:   "aiproxy",
+		Kind:   policy.ExitProxy,
+		Slot:   1,
+		Proxy:  &policy.ProxyExit{Listen: ProxyListen, UpstreamFile: "/etc/vnm/exits/aiproxy/upstream"},
+		Health: policy.Probe{URL: health, Expect: regexp.MustCompile(`^$`)},
+	})
+	cfg.Lists = append(cfg.Lists, policy.List{Name: "ai", Suffix: slices.Clone(AIDomains), Bounds: policy.DefaultBounds})
+	cfg.Rules = append(cfg.Rules, policy.Rule{
+		Lists:        []string{"ai"},
+		Action:       policy.Action{Kind: policy.ActionExit, Exit: "aiproxy"},
+		Fallback:     policy.ActionExit,
+		FallbackExit: "warp",
+	})
+}

@@ -249,8 +249,14 @@ func outcomeName(o inspect.Outcome, exit *netstate.Exit) string {
 	case inspect.OutcomeBlock:
 		return "BLOCK"
 	case inspect.OutcomeExit:
+		if exit.Proxy != nil {
+			return fmt.Sprintf("PROXY EXIT (mark 0x%x, TCP relayed on port %d, the rest refused)", netstate.ExitMark(exit.Slot), exit.Proxy.Port)
+		}
 		return fmt.Sprintf("EXIT dev %s (mark 0x%x, table %d)", exit.Iface, netstate.ExitMark(exit.Slot), netstate.ExitTable(exit.Slot))
 	case inspect.OutcomeRefused:
+		if exit.Proxy != nil {
+			return fmt.Sprintf("FALLBACK (proxy exit on port %d declared dead: mark 0x%x)", exit.Proxy.Port, exit.Proxy.Fallback.Mark)
+		}
 		return fmt.Sprintf("REFUSED (exit dev %s declared dead)", exit.Iface)
 	default:
 		return "UNKNOWN"

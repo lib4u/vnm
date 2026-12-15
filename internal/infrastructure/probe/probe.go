@@ -18,11 +18,11 @@ import (
 	"net/http"
 	"net/netip"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/lib4u/vnm/internal/domain/netstate"
 	"github.com/lib4u/vnm/internal/domain/policy"
+	"github.com/lib4u/vnm/internal/infrastructure/sockmark"
 	"github.com/lib4u/vnm/internal/usecase/exits"
 )
 
@@ -97,7 +97,7 @@ func (p *HTTP) Probe(ctx context.Context, e policy.Exit) error {
 	target := net.JoinHostPort(addr.String(), port)
 	// The bypass bit keeps the probe out of the classification: a dead exit's
 	// reject must not refuse the very probe that could bring it back.
-	dialer := &net.Dialer{Control: markSocket(netstate.BypassToExit(e.Slot))}
+	dialer := &net.Dialer{Control: sockmark.Control(netstate.BypassToExit(e.Slot))}
 	client := &http.Client{
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -151,23 +151,4 @@ func (p *HTTP) resolve(ctx context.Context, host string) (netip.Addr, error) {
 	}
 	p.cache[host] = resolved{addr: addrs[0], until: p.now().Add(resolveTTL)}
 	return addrs[0], nil
-}
-
-// markSocket sets SO_MARK before connect, so the connection is routed by the
-// mark from its first packet. Marking later, in netfilter, would come after the
-// source address was chosen and the probe would fail for the wrong reason.
-func markSocket(mark uint32) func(network, address string, c syscall.RawConn) error {
-	return func(_, _ string, c syscall.RawConn) error {
-		var sockErr error
-		err := c.Control(func(fd uintptr) {
-			sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_MARK, int(mark))
-		})
-		if err != nil {
-			return err
-		}
-		if sockErr != nil {
-			return fmt.Errorf("set SO_MARK %#x: %w", mark, sockErr)
-		}
-		return nil
-	}
 }

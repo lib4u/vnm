@@ -47,7 +47,7 @@ const (
 
 // BypassToExit is the mark of a socket that must leave through an exit without
 // being classified.
-func BypassToExit(slot int) uint32 { return ExitMark(slot) | BypassBit }
+func BypassToExit(slot int) uint32 { return VerdictExit(slot).Bypassing() }
 
 // MaxSlots is how many exits fit into the owned rule priorities: two rules per
 // slot in 1000–1009.
@@ -97,6 +97,10 @@ type Verdict struct {
 // VerdictExit sends a connection through the exit in the given slot.
 func VerdictExit(slot int) Verdict { return Verdict{Mark: ExitMark(slot)} }
 
+// Bypassing is the socket mark that sends a connection the agent opens itself
+// the verdict's way without being classified (BypassToExit).
+func (v Verdict) Bypassing() uint32 { return v.Mark | BypassBit }
+
 var (
 	// VerdictBlock rejects a connection.
 	VerdictBlock = Verdict{Mark: MarkBlock}
@@ -132,8 +136,21 @@ type Decision struct {
 
 // Exit is an exit as the kernel sees it.
 type Exit struct {
-	Slot  int
+	Slot int
+	// Iface is a tunnel exit's interface; a proxy exit has none.
 	Iface string
+	// Proxy is set for a proxy exit: its connections are redirected to the
+	// agent instead of being routed.
+	Proxy *ProxyExit `json:",omitempty"`
+}
+
+// ProxyExit is how the kernel serves a proxy exit.
+type ProxyExit struct {
+	// Port is the local port its TCP connections are redirected to.
+	Port uint16
+	// Fallback is the verdict a new connection takes instead while the exit
+	// is declared dead: a tunnel exit's or VerdictBlock, never direct.
+	Fallback Verdict
 }
 
 // Ports are the locally bound ports, per transport.
@@ -165,6 +182,11 @@ type Classify struct {
 	// ResolverUID is the user the resolver queries its upstreams as: the
 	// host's redirect lets its packets through, or it would ask itself.
 	ResolverUID uint32
+	// RefuseEncrypted refuses tunnel clients' encrypted DNS — port 853, and
+	// HTTPS to DoHResolvers — so they fall back to the plain DNS the
+	// resolver answers (policy.DNS.RefuseEncrypted). Only with a resolver.
+	RefuseEncrypted bool
+	DoHResolvers    []netip.Prefix
 	// Failover is the verdict of every new IPv4 connection no decision
 	// matched while the resolver does not answer (FailoverActive); the zero
 	// Verdict means none. Without the resolver the domain lists learn no

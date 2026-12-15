@@ -88,3 +88,33 @@ func TestPublishReplacesFile(t *testing.T) {
 		t.Fatalf("temporary files left: %v", entries)
 	}
 }
+
+// A proxy exit's relay counts are published per exit; without proxy exits
+// none of its metrics appear.
+func TestRenderProxies(t *testing.T) {
+	s := snapshot()
+	if out := metrics.Render(s); strings.Contains(out, "vnm_proxy_") {
+		t.Fatalf("proxy metrics without a proxy exit:\n%s", out)
+	}
+	s.Proxies = map[string]agent.ProxyStats{"aiproxy": {
+		Connections: 7, Active: 2, Relayed: 6, Passed: 1,
+		Failures: map[string]uint64{"connect": 1, "dial": 2},
+		BytesUp:  1000, BytesDown: 5000,
+	}}
+	out := metrics.Render(s)
+	for _, want := range []string{
+		`vnm_proxy_connections_total{exit="aiproxy"} 7` + "\n",
+		`vnm_proxy_active{exit="aiproxy"} 2` + "\n",
+		`vnm_proxy_relayed_total{exit="aiproxy"} 6` + "\n",
+		`vnm_proxy_passed_total{exit="aiproxy"} 1` + "\n",
+		`vnm_proxy_failures_total{exit="aiproxy",reason="connect"} 1` + "\n",
+		`vnm_proxy_failures_total{exit="aiproxy",reason="dial"} 2` + "\n",
+		`vnm_proxy_bytes_total{exit="aiproxy",direction="up"} 1000` + "\n",
+		`vnm_proxy_bytes_total{exit="aiproxy",direction="down"} 5000` + "\n",
+		"# TYPE vnm_proxy_active gauge\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+}

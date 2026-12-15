@@ -77,7 +77,7 @@ func TestParseRejects(t *testing.T) {
 		{"bad endpoint", [2]string{`"162.159.192.1:2408"`, `"engage.cloudflareclient.com:2408"`}, "endpoint"},
 		{"plain http probe", [2]string{"https://www.cloudflare.com", "http://www.cloudflare.com"}, "must be https with a host"},
 		{"bad action", [2]string{"action: exit:warp", "action: tunnel"}, "action \"tunnel\""},
-		{"direct fallback", [2]string{"fallback: block", "fallback: direct"}, "only block"},
+		{"direct fallback", [2]string{"fallback: block", "fallback: direct"}, "is not block or exit:<name>"},
 		{"domain validation still runs", [2]string{"slot: 0", "slot: 7"}, "outside 0..4"},
 		{"argument after direct", [2]string{"action: exit:warp", "action: direct:warp"}, `action "direct:warp"`},
 		{"argument after block", [2]string{"action: exit:warp", `action: "block:"`}, `action "block:"`},
@@ -224,5 +224,88 @@ func TestParseGuardRejects(t *testing.T) {
 				t.Fatalf("error %v does not mention %q", err, tt.want)
 			}
 		})
+	}
+}
+
+// withProxy is minimal with a proxy exit taking an AI list ahead of the RU
+// rule, falling back to the warp exit.
+var withProxy = "dns: { port: 5353, upstreams: [\"1.1.1.1:53\"] }\n" + strings.Replace(strings.Replace(minimal, "lists:\n", `  - name: aiproxy
+    kind: proxy
+    slot: 1
+    listen: 12080
+    upstream_file: /etc/vnm/exits/aiproxy/upstream
+    health: { url: "https://www.gstatic.com/generate_204", expect: "^$" }
+lists:
+  - name: ai
+    suffix: [gemini.google.com]
+`, 1), "policy:\n", `policy:
+  - lists: [ai]
+    action: exit:aiproxy
+    fallback: exit:warp
+`, 1)
+
+func TestParseProxyExit(t *testing.T) {
+	cfg, err := configfile.Parse([]byte(withProxy))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	proxy, ok := cfg.Exit("aiproxy")
+	if !ok || !proxy.IsProxy() || proxy.Slot != 1 || proxy.Iface != "" {
+		t.Fatalf("proxy exit = %+v", proxy)
+	}
+	if *proxy.Proxy != (policy.ProxyExit{Listen: 12080, UpstreamFile: "/etc/vnm/exits/aiproxy/upstream"}) {
+		t.Fatalf("proxy settings = %+v", *proxy.Proxy)
+	}
+	if warp, _ := cfg.Exit("warp"); warp.Kind != policy.ExitTunnel {
+		t.Fatalf("an exit without a kind must be a tunnel, got %+v", warp.Kind)
+	}
+	rule := cfg.Rules[0]
+	if rule.Action.Exit != "aiproxy" || rule.Fallback != policy.ActionExit || rule.FallbackExit != "warp" {
+		t.Fatalf("rule = %+v", rule)
+	}
+	if got := cfg.Tunnels(); len(got) != 1 || got[0].Name != "warp" {
+		t.Fatalf("tunnels = %+v", got)
+	}
+}
+
+func TestParseRejectsProxy(t *testing.T) {
+	tests := []struct {
+		name    string
+		replace [2]string
+		want    string
+	}{
+		{"unknown kind", [2]string{"kind: proxy", "kind: socks"}, `kind "socks" is not tunnel or proxy`},
+		{"fallback to nothing", [2]string{"fallback: exit:warp", `fallback: "exit:"`}, "is not block or exit:<name>"},
+		{"fallback direct", [2]string{"fallback: exit:warp", "fallback: direct"}, "is not block or exit:<name>"},
+		{"tunnel exit falls back to an exit", [2]string{"    action: exit:warp\n    fallback: block", "    action: exit:warp\n    fallback: exit:aiproxy"},
+			"only a proxy exit falls back to another exit"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := strings.Replace(withProxy, tt.replace[0], tt.replace[1], 1)
+			if data == withProxy {
+				t.Fatalf("replacement %q not found", tt.replace[0])
+			}
+			_, err := configfile.Parse([]byte(data))
+			if !errors.Is(err, policy.ErrInvalid) || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error %v does not mention %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseEncryptedDNSRefusal(t *testing.T) {
+	data := strings.Replace(withProxy, `dns: { port: 5353, upstreams: ["1.1.1.1:53"] }`,
+		`dns: { port: 5353, upstreams: ["1.1.1.1:53"], refuse_encrypted: true, doh_resolvers: ["1.1.1.1", "2606:4700:4700::1111"] }`, 1)
+	cfg, err := configfile.Parse([]byte(data))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if !cfg.DNS.RefuseEncrypted || len(cfg.DNS.DoHResolvers) != 2 || cfg.DNS.DoHResolvers[1].String() != "2606:4700:4700::1111" {
+		t.Fatalf("dns = %+v", cfg.DNS)
+	}
+	bad := strings.Replace(data, `"1.1.1.1", "2606`, `"one.one.one.one", "2606`, 1)
+	if _, err := configfile.Parse([]byte(bad)); err == nil || !strings.Contains(err.Error(), "dns doh resolver") {
+		t.Fatalf("a name as doh resolver: %v", err)
 	}
 }

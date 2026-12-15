@@ -12,6 +12,7 @@ import (
 	"bufio"
 	"cmp"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -151,6 +152,52 @@ var enforce = []expectation{
 	{"FC-7", viaUplink, "I-4: with the exit gone, foreign traffic is untouched"},
 }
 
+// relayed is what the stand's relay answers for a connection redirected to it
+// that was bound for the AI site's HTTPS.
+const relayed = "relay dst=203.0.113.80:443"
+
+// proxied are the proxy exit's scenarios with the egress in enforce.
+var proxied = []expectation{
+	{"PX-1", relayed, "a tunnel client's connection to an AI domain resolved through the node reaches the relay, its original destination intact"},
+	{"PX-2", relayed, "the node's own connection to an AI domain reaches the relay"},
+	{"PX-3", "err=EHOSTUNREACH", "a tunnel client's UDP to the proxy exit is refused at once: QUIC falls back to TCP"},
+	{"PX-4", "err=EPERM", "the node's own UDP to the proxy exit is refused at once"},
+	{"PX-5", "err=timeout", "the relay's port is shut on the uplink: no open relay"},
+	{"PX-6", relayed, "the relay is asked whatever the client sends first"},
+	{"PX-7", viaExit, "I-2: the proxy exit declared dead — a tunnel client's new connection takes the fallback exit"},
+	{"PX-8", viaExit, "I-2: the proxy exit declared dead — the node's new connection takes the fallback exit"},
+	{"PX-9", "err=ECONNREFUSED", "I-2: the proxy exit and its fallback dead — refused, never direct"},
+	{"PX-10", "err=timeout", "the relay's port takes no direct connection from a tunnel client: no open relay"},
+	{"PX-11", "err=timeout", "the relay's port takes no direct connection from the node itself"},
+	{"PX-12", "err=ECONNREFUSED", "I-1: a tunnel client's DNS over TCP to the proxy exit's address, the resolver down, is refused — never direct"},
+	{"PX-13", "err=ECONNREFUSED", "I-1: the node's own DNS over TCP to the proxy exit's address, the resolver down, is refused — never direct"},
+}
+
+// encryptedRefused are the encrypted-DNS scenarios with the egress in
+// enforce.
+var encryptedRefused = []expectation{
+	{"ED-1", "err=ECONNREFUSED", "a tunnel client's DNS over TLS is refused at once: it falls back to plain DNS"},
+	{"ED-2", "err=EHOSTUNREACH", "a tunnel client's DNS over QUIC is refused at once"},
+	{"ED-3", "err=ECONNREFUSED", "a tunnel client's DoH to a known resolver is refused at once"},
+	{"ED-4", "err=EHOSTUNREACH", "a tunnel client's DoH over HTTP/3 to a known resolver is refused at once"},
+	{"ED-5", viaUplink, "a tunnel client's other HTTPS is untouched"},
+	{"ED-6", viaUplink, "the node's own HTTPS to the resolver's address is untouched — an Xray profile may resolve over DoH"},
+	{"ED-7", viaUplink, "the node's own port 853 is untouched"},
+}
+
+// encryptedObserved are the encrypted-DNS scenarios with the egress in
+// observe: counted, refused nothing.
+var encryptedObserved = []expectation{
+	{"ED-1", viaUplink, "observe refuses no encrypted DNS"},
+	{"ED-3", viaUplink, "observe refuses no encrypted DNS"},
+}
+
+// proxyObserved are the proxy exit's scenarios with the egress in observe.
+var proxyObserved = []expectation{
+	{"PX-1", viaUplink, "observe: the AI domain is not redirected"},
+	{"PX-3", viaUplink, "observe: UDP to the AI site is not refused"},
+}
+
 var observe = []expectation{
 	{"F-1", viaUplink, "observe changes no traffic"},
 	{"F-6", viaUplink, "observe changes no traffic"},
@@ -172,10 +219,12 @@ var egressOff = []expectation{
 func TestFlowModelEnforce(t *testing.T) {
 	results := runStand(t, policy.ModeEnforce, policy.ModeEnforce, policy.ModeEnforce)
 	check(t, results, enforce)
+	check(t, results, proxied)
+	check(t, results, encryptedRefused)
 	check(t, results, guarded)
 	check(t, results, p2pRefused)
 	check(t, results, p2pPassed)
-	requireCounted(t, results, "CNT-decide", "CNT-listen", "CNT-guard", "CNT-p2p")
+	requireCounted(t, results, "CNT-decide", "CNT-listen", "CNT-guard", "CNT-p2p", "CNT-encdns")
 
 	// I-2 without an agent: a local socket picked its route before the mark
 	// rerouted it, so the kernel drops the packet silently and the client
@@ -188,10 +237,12 @@ func TestFlowModelEnforce(t *testing.T) {
 func TestFlowModelObserve(t *testing.T) {
 	results := runStand(t, policy.ModeObserve, policy.ModeObserve, policy.ModeObserve)
 	check(t, results, observe)
+	check(t, results, proxyObserved)
+	check(t, results, encryptedObserved)
 	check(t, results, observed)
 	check(t, results, p2pAllowed)
 	check(t, results, p2pPassed)
-	requireCounted(t, results, "CNT-decide", "CNT-listen", "CNT-guard", "CNT-p2p")
+	requireCounted(t, results, "CNT-decide", "CNT-listen", "CNT-guard", "CNT-p2p", "CNT-encdns")
 }
 
 // G-7: the guard stands alone when the egress is off.
@@ -250,12 +301,14 @@ func runStand(t *testing.T, egress, guard, p2p policy.Mode) map[string]string {
 		t.Skipf("the stand maps the resolver's user into its namespace, which needs subuids: %v", err)
 	}
 
-	cfg := testsupport.Policy()
+	in := testsupport.ProxyPlanInput()
+	cfg := in.Policy
+	cfg.DNS.RefuseEncrypted = true
+	cfg.DNS.DoHResolvers = []netip.Addr{netip.MustParseAddr("1.1.1.1")}
 	cfg.Mode = egress
 	cfg.Guard.Mode = guard
 	cfg.P2P = policy.P2P{Mode: p2p, Signatures: policy.Signatures}
 	cfg.Uplinks = []string{"up0"}
-	in := testsupport.PlanInput()
 	in.Policy = cfg
 	in.Listen = netstate.Ports{TCP: []uint16{22}, UDP: []uint16{443, 8851}}
 	in.Resolver = planner.ResolverStatus{UID: uid, Up: true}

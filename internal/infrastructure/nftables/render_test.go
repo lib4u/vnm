@@ -2,6 +2,7 @@ package nftables_test
 
 import (
 	"flag"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,6 +33,15 @@ func plannedWith(t *testing.T, mutate func(*policy.Config)) netstate.State {
 	return testsupport.MustPlan(t, in)
 }
 
+// plannedProxy is the enforce node with a proxy exit taking an AI list,
+// falling back to the tunnel exit.
+func plannedProxy(t *testing.T) netstate.State {
+	t.Helper()
+	in := testsupport.ProxyPlanInput()
+	in.Listen = netstate.Ports{TCP: []uint16{22, 443}, UDP: []uint16{8851}}
+	return testsupport.MustPlan(t, in)
+}
+
 // guardOnly is a node whose egress is off: the table holds the guard alone.
 func guardOnly(cfg *policy.Config) {
 	cfg.Mode = policy.ModeOff
@@ -55,6 +65,16 @@ func TestRenderGolden(t *testing.T) {
 		"observe":    planned(t, policy.ModeObserve),
 		"guard-only": plannedWith(t, guardOnly),
 		"p2p-only":   plannedWith(t, p2pOnly),
+		"proxy":      plannedProxy(t),
+		"encrypted-dns": plannedWith(t, func(cfg *policy.Config) {
+			cfg.DNS.RefuseEncrypted = true
+			cfg.DNS.DoHResolvers = []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("2606:4700:4700::1111")}
+		}),
+		"encrypted-dns-observe": plannedWith(t, func(cfg *policy.Config) {
+			cfg.Mode = policy.ModeObserve
+			cfg.DNS.RefuseEncrypted = true
+			cfg.DNS.DoHResolvers = []netip.Addr{netip.MustParseAddr("1.1.1.1")}
+		}),
 	}
 	for name, state := range states {
 		t.Run(name, func(t *testing.T) {

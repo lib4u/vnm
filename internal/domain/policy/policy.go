@@ -88,9 +88,12 @@ type Action struct {
 type Rule struct {
 	Lists  []string
 	Action Action
-	// Fallback applies while the exit is unavailable. Only ActionBlock is
-	// valid: a dead exit must never turn into a direct way out (invariant I-2).
-	Fallback ActionKind
+	// Fallback applies while the exit is unavailable. A dead exit must never
+	// turn into a direct way out (invariant I-2): a tunnel exit falls back to
+	// ActionBlock only; a proxy exit to ActionBlock or to a tunnel exit, named
+	// by FallbackExit — whose own death then blocks.
+	Fallback     ActionKind
+	FallbackExit string
 }
 
 // SourceKind is where a list gets its entries from.
@@ -170,15 +173,45 @@ type Probe struct {
 	Expect *regexp.Regexp
 }
 
-// Exit is a way out other than the uplink. The agent treats every exit as a
-// plain WireGuard interface; what provider stands behind it is known only to
-// the installer that wrote Conf.
+// ExitKind is how an exit carries traffic.
+type ExitKind uint8
+
+const (
+	// ExitTunnel is a WireGuard interface: marked packets are routed into it.
+	// It is the zero value — what an exit without a kind is.
+	ExitTunnel ExitKind = iota
+	// ExitProxy is an upstream HTTP proxy: marked TCP connections are
+	// redirected to the agent, which reads the destination's name from the
+	// connection and asks the proxy for it (CONNECT name:port). Anything but
+	// TCP bound for it is refused, so QUIC falls back to TCP.
+	ExitProxy
+)
+
+// ProxyExit is what a proxy exit has instead of an interface.
+type ProxyExit struct {
+	// Listen is the local port redirected connections arrive at. It is shut
+	// on the uplinks and the tunnel exits.
+	Listen uint16
+	// UpstreamFile holds the proxy URL, http://user:password@host:port: a
+	// secret, kept out of the policy, which is world-readable.
+	UpstreamFile string
+}
+
+// Exit is a way out other than the uplink. A tunnel exit is a plain WireGuard
+// interface; what provider stands behind it is known only to the installer
+// that wrote Conf. A proxy exit is an upstream proxy the agent relays to.
 type Exit struct {
 	Name string
+	Kind ExitKind
 	// Slot fixes the exit's mark, routing table and rule priorities. It is set
 	// explicitly so that reordering exits in the file never renumbers them.
-	Slot  int
+	// A proxy exit keeps its slot's rules too, with no route: whatever is
+	// marked for it and not redirected is unreachable.
+	Slot int
+	// Iface, Conf, Endpoints and Renew belong to tunnel exits; Proxy to proxy
+	// exits.
 	Iface string
+	Proxy *ProxyExit
 	// Conf is the WireGuard configuration the agent brings the interface up from.
 	Conf string
 	// Endpoints are tried in order when the current one stops working.
@@ -217,6 +250,17 @@ type DNS struct {
 	Port uint16
 	// Upstreams answer the resolver. They are exempt from the policy.
 	Upstreams []netip.AddrPort
+	// RefuseEncrypted refuses the encrypted DNS of tunnel clients — DNS over
+	// TLS and QUIC on port 853, DNS over HTTPS to DoHResolvers: it goes past
+	// the resolver, so the domain lists never learn its addresses and the
+	// client's listed domains leave directly (a phone's "Private DNS"). A
+	// refused client falls back to plain DNS, which the resolver answers. The
+	// node's own processes are left alone.
+	RefuseEncrypted bool
+	// DoHResolvers are the addresses of public DoH resolvers whose HTTPS a
+	// tunnel client is refused while RefuseEncrypted holds; DoH to any other
+	// address cannot be told from other HTTPS.
+	DoHResolvers []netip.Addr
 }
 
 // GeoFiles are the URLs of the v2fly geo files that geoip: and geosite:
@@ -243,6 +287,21 @@ type Config struct {
 	Exempt []netip.Prefix
 	Guard  Guard
 	P2P    P2P
+}
+
+// IsProxy reports whether the exit is a proxy exit.
+func (e Exit) IsProxy() bool { return e.Kind == ExitProxy }
+
+// Tunnels returns the tunnel exits, in file order: the ones with an
+// interface.
+func (c Config) Tunnels() []Exit {
+	var out []Exit
+	for _, e := range c.Exits {
+		if !e.IsProxy() {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // Exit returns the exit with the given name.

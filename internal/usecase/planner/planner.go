@@ -119,24 +119,57 @@ func planEgress(state *netstate.State, in Input) error {
 	state.DNS = dns
 	if dns.Enabled() {
 		c.ResolverUID = in.Resolver.UID
+		if cfg.DNS.RefuseEncrypted {
+			c.RefuseEncrypted = true
+			for _, a := range cfg.DNS.DoHResolvers {
+				a = a.Unmap()
+				c.DoHResolvers = append(c.DoHResolvers, netip.PrefixFrom(a, a.BitLen()))
+			}
+			c.DoHResolvers = netstate.NormalizePrefixes(c.DoHResolvers)
+		}
 		state.Health.ResolverUp = in.Resolver.Up
 		if !c.Observe {
-			c.Failover = failover(sets, decisions)
+			c.Failover = failover(sets, decisions, proxyVerdicts(cfg))
 		}
 	}
 	healthy := map[int]bool{}
 	for _, e := range cfg.ExitsBySlot() {
-		c.Exits = append(c.Exits, netstate.Exit{Slot: e.Slot, Iface: e.Iface})
+		exit := netstate.Exit{Slot: e.Slot, Iface: e.Iface}
+		if e.IsProxy() {
+			exit.Proxy = &netstate.ProxyExit{Port: e.Proxy.Listen, Fallback: ProxyFallback(cfg, e.Name)}
+		}
+		c.Exits = append(c.Exits, exit)
+		// A proxy exit keeps its slot's rules and never gets a route: what is
+		// marked for it and not redirected — anything but TCP — is
+		// unreachable in the kernel alone.
 		rules := netstate.ExitRules(e.Slot)
 		state.Rules = append(state.Rules, rules[:]...)
 		status := in.Exits[e.Name]
-		if status.Present {
+		if status.Present && !e.IsProxy() {
 			state.Routes = append(state.Routes, netstate.Route{Table: netstate.ExitTable(e.Slot), Dev: e.Iface})
 		}
 		healthy[e.Slot] = status.Healthy
 	}
 	state.Health.DeadSlots = DeadSlots(c.Exits, healthy)
 	return nil
+}
+
+// ProxyFallback is the verdict a proxy exit's connections take while it is
+// dead — and, in its relay, those that name no domain of its lists: the
+// fallback of the rules sending traffic to it, which Validate requires to be
+// one and the same, block or a tunnel exit. A proxy exit no rule uses blocks.
+func ProxyFallback(cfg policy.Config, name string) netstate.Verdict {
+	for _, r := range cfg.Rules {
+		if r.Action.Kind != policy.ActionExit || r.Action.Exit != name {
+			continue
+		}
+		if r.Fallback == policy.ActionExit {
+			target, _ := cfg.Exit(r.FallbackExit) // Validate guarantees it exists.
+			return netstate.VerdictExit(target.Slot)
+		}
+		return netstate.VerdictBlock
+	}
+	return netstate.VerdictBlock
 }
 
 // DeadSlots returns, in ascending order, the slots of the exits not known to
@@ -261,18 +294,36 @@ func listSets(list policy.List, ranges []netip.Prefix) []netstate.AddrSet {
 // which is not direct — the way the policy sends the domains whose addresses
 // the resolver would have learnt, by the precedence of its rules. A direct
 // one is skipped: failing over is about never leaving from the node's own
-// address. None means no failover: no domain list keeps anything off it.
-func failover(sets []netstate.AddrSet, decisions []netstate.Decision) netstate.Verdict {
+// address. A proxy exit's is replaced by its fallback: it relays only what it
+// can name, and every IPv4 destination of the node would be sent to it. None
+// means no failover: no domain list keeps anything off it.
+func failover(sets []netstate.AddrSet, decisions []netstate.Decision, proxies map[netstate.Verdict]netstate.Verdict) netstate.Verdict {
 	dynamic := map[string]bool{}
 	for _, s := range sets {
 		dynamic[s.Name] = s.Dynamic
 	}
 	for _, d := range decisions {
-		if d.Family == netstate.IPv4 && dynamic[d.Set] && d.Verdict != netstate.VerdictDirect {
-			return d.Verdict
+		if d.Family != netstate.IPv4 || !dynamic[d.Set] || d.Verdict == netstate.VerdictDirect {
+			continue
 		}
+		if fb, ok := proxies[d.Verdict]; ok {
+			return fb
+		}
+		return d.Verdict
 	}
 	return netstate.Verdict{}
+}
+
+// proxyVerdicts maps the verdict of each of the policy's proxy exits to its
+// fallback's.
+func proxyVerdicts(cfg policy.Config) map[netstate.Verdict]netstate.Verdict {
+	out := map[netstate.Verdict]netstate.Verdict{}
+	for _, e := range cfg.Exits {
+		if e.IsProxy() {
+			out[netstate.VerdictExit(e.Slot)] = ProxyFallback(cfg, e.Name)
+		}
+	}
+	return out
 }
 
 // resolver plans the resolver that fills the dynamic sets: one domain set per

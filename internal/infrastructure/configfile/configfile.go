@@ -96,8 +96,13 @@ func toDomain(dto fileDTO) (policy.Config, error) {
 		Mode:    c.mode(dto.Mode),
 		Uplinks: dto.Uplinks,
 		Geo:     policy.GeoFiles{GeoIP: dto.Geo.GeoIP, GeoSite: dto.Geo.GeoSite},
-		DNS:     policy.DNS{Port: dto.DNS.Port, Upstreams: c.addrPorts("dns upstream", dto.DNS.Upstreams)},
-		Exempt:  c.prefixes("exempt", dto.Exempt),
+		DNS: policy.DNS{
+			Port:            dto.DNS.Port,
+			Upstreams:       c.addrPorts("dns upstream", dto.DNS.Upstreams),
+			RefuseEncrypted: dto.DNS.RefuseEncrypted,
+			DoHResolvers:    c.addrs("dns doh resolver", dto.DNS.DoHResolvers),
+		},
+		Exempt: c.prefixes("exempt", dto.Exempt),
 	}
 	for _, e := range dto.Exits {
 		cfg.Exits = append(cfg.Exits, c.exit(e))
@@ -191,6 +196,17 @@ func (c *converter) exit(e exitDTO) policy.Exit {
 	out := policy.Exit{
 		Name: e.Name, Slot: e.Slot, Iface: e.Iface, Conf: e.Conf,
 		Endpoints: c.addrPorts(fmt.Sprintf("exit %q: endpoint", e.Name), e.Endpoints),
+	}
+	switch e.Kind {
+	case "", "tunnel":
+	case "proxy":
+		out.Kind = policy.ExitProxy
+	default:
+		c.fail("exit %q: kind %q is not tunnel or proxy", e.Name, e.Kind)
+	}
+	if e.Listen != 0 || e.UpstreamFile != "" {
+		// On a tunnel exit Validate names the reason: proxy settings there.
+		out.Proxy = &policy.ProxyExit{Listen: e.Listen, UpstreamFile: e.UpstreamFile}
 	}
 	if e.Health.URL != "" {
 		u, err := url.Parse(e.Health.URL)
@@ -302,6 +318,19 @@ func (c *converter) addrPorts(where string, raw []string) []netip.AddrPort {
 	return out
 }
 
+func (c *converter) addrs(where string, raw []string) []netip.Addr {
+	var out []netip.Addr
+	for _, s := range raw {
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			c.fail("%s %q: %v", where, s, err)
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
 func (c *converter) prefixes(where string, raw []string) []netip.Prefix {
 	var out []netip.Prefix
 	for _, s := range raw {
@@ -328,13 +357,15 @@ func (c *converter) rule(i int, r ruleDTO) policy.Rule {
 	default:
 		c.fail("policy %d: action %q is not exit:<name>, block or direct", i, r.Action)
 	}
-	switch r.Fallback {
-	case "":
-	case "block":
+	switch kind, exit, hasArg := strings.Cut(r.Fallback, ":"); {
+	case r.Fallback == "":
+	case kind == "block" && !hasArg:
 		out.Fallback = policy.ActionBlock
+	case kind == "exit" && exit != "":
+		// Validate decides whether this rule may fall back to that exit.
+		out.Fallback, out.FallbackExit = policy.ActionExit, exit
 	default:
-		// Validate names the reason; here the value is simply not a fallback.
-		c.fail("policy %d: fallback %q — only block is allowed", i, r.Fallback)
+		c.fail("policy %d: fallback %q is not block or exit:<name>", i, r.Fallback)
 	}
 	return out
 }

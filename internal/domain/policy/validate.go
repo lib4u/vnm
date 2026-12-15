@@ -61,6 +61,7 @@ func (c Config) validateExits(p *problems) {
 	names := map[string]bool{}
 	slots := map[int]bool{}
 	ifaces := map[string]bool{}
+	listens := map[uint16]bool{}
 	for _, e := range c.Exits {
 		switch {
 		case !namePattern.MatchString(e.Name):
@@ -78,36 +79,13 @@ func (c Config) validateExits(p *problems) {
 		}
 		slots[e.Slot] = true
 
-		switch {
-		case !ifacePattern.MatchString(e.Iface):
-			p.add("exit %q: %q is not an interface name", e.Name, e.Iface)
-		case ifaces[e.Iface]:
-			p.add("exit %q: interface %q is used by another exit", e.Name, e.Iface)
-		case uplinks[e.Iface]:
-			p.add("exit %q: interface %q is also an uplink", e.Name, e.Iface)
-		}
-		ifaces[e.Iface] = true
-
-		if e.Conf == "" {
-			p.add("exit %q: conf is not set", e.Name)
-		}
-		if len(e.Endpoints) == 0 {
-			p.add("exit %q: no endpoints", e.Name)
-		}
-		for _, ep := range e.Endpoints {
-			if !ep.IsValid() {
-				p.add("exit %q: endpoint %v is not valid", e.Name, ep)
-			}
-		}
-		if r := e.Renew; r != nil {
-			switch {
-			case len(r.Command) == 0 || !path.IsAbs(r.Command[0]):
-				p.add("exit %q: renew command must start with an absolute path", e.Name)
-			case r.After < MinRenewAfter:
-				p.add("exit %q: renew after %v is below %v", e.Name, r.After, MinRenewAfter)
-			case r.Every < MinRenewEvery:
-				p.add("exit %q: renew every %v is below %v", e.Name, r.Every, MinRenewEvery)
-			}
+		switch e.Kind {
+		case ExitTunnel:
+			c.validateTunnel(p, e, uplinks, ifaces)
+		case ExitProxy:
+			c.validateProxy(p, e, listens)
+		default:
+			p.add("exit %q: kind is not set", e.Name)
 		}
 		switch {
 		case e.Health.URL == nil || e.Health.Expect == nil:
@@ -115,6 +93,70 @@ func (c Config) validateExits(p *problems) {
 		case !isHTTPS(e.Health.URL):
 			p.add("exit %q: health url %q must be https with a host", e.Name, e.Health.URL)
 		}
+	}
+}
+
+// validateTunnel checks what a WireGuard exit needs: an interface of its own,
+// its config and endpoints.
+func (c Config) validateTunnel(p *problems, e Exit, uplinks, ifaces map[string]bool) {
+	switch {
+	case !ifacePattern.MatchString(e.Iface):
+		p.add("exit %q: %q is not an interface name", e.Name, e.Iface)
+	case ifaces[e.Iface]:
+		p.add("exit %q: interface %q is used by another exit", e.Name, e.Iface)
+	case uplinks[e.Iface]:
+		p.add("exit %q: interface %q is also an uplink", e.Name, e.Iface)
+	}
+	ifaces[e.Iface] = true
+
+	if e.Conf == "" {
+		p.add("exit %q: conf is not set", e.Name)
+	}
+	if len(e.Endpoints) == 0 {
+		p.add("exit %q: no endpoints", e.Name)
+	}
+	for _, ep := range e.Endpoints {
+		if !ep.IsValid() {
+			p.add("exit %q: endpoint %v is not valid", e.Name, ep)
+		}
+	}
+	if e.Proxy != nil {
+		p.add("exit %q: proxy settings belong to proxy exits", e.Name)
+	}
+	if r := e.Renew; r != nil {
+		switch {
+		case len(r.Command) == 0 || !path.IsAbs(r.Command[0]):
+			p.add("exit %q: renew command must start with an absolute path", e.Name)
+		case r.After < MinRenewAfter:
+			p.add("exit %q: renew after %v is below %v", e.Name, r.After, MinRenewAfter)
+		case r.Every < MinRenewEvery:
+			p.add("exit %q: renew every %v is below %v", e.Name, r.Every, MinRenewEvery)
+		}
+	}
+}
+
+// validateProxy checks what a proxy exit needs: a local port no one else
+// takes and the file with its upstream. It has no interface, config,
+// endpoints or renew command.
+func (c Config) validateProxy(p *problems, e Exit, listens map[uint16]bool) {
+	if e.Iface != "" || e.Conf != "" || len(e.Endpoints) > 0 || e.Renew != nil {
+		p.add("exit %q: a proxy exit has no iface, conf, endpoints or renew", e.Name)
+	}
+	if e.Proxy == nil {
+		p.add("exit %q: proxy listen and upstream_file are required", e.Name)
+		return
+	}
+	switch port := e.Proxy.Listen; {
+	case port < 1024:
+		p.add("exit %q: listen port %d must be 1024 or above", e.Name, port)
+	case listens[port]:
+		p.add("exit %q: listen port %d is taken by another proxy exit", e.Name, port)
+	case port == c.DNS.Port:
+		p.add("exit %q: listen port %d is the resolver's", e.Name, port)
+	}
+	listens[e.Proxy.Listen] = true
+	if !path.IsAbs(e.Proxy.UpstreamFile) {
+		p.add("exit %q: upstream_file must be an absolute path", e.Name)
 	}
 }
 
@@ -188,7 +230,15 @@ func (c Config) validateGeo(p *problems) {
 // validateDNS requires a resolver whenever a rule uses domain lists. Port 53
 // is left to the host's resolver.
 func (c Config) validateDNS(p *problems) {
+	for _, a := range c.DNS.DoHResolvers {
+		if !a.IsValid() {
+			p.add("dns: doh resolver %v is not valid", a)
+		}
+	}
 	if !c.UsesDomains() {
+		if c.DNS.RefuseEncrypted {
+			p.add("dns: refuse_encrypted needs domain lists — without them nothing is resolved through the node")
+		}
 		return
 	}
 	if c.DNS.Port < 1024 {
@@ -223,9 +273,20 @@ func (c Config) validateRules(p *problems) {
 		// never match and would share its counters.
 		p.add("list %q is named more than once in the rules", name)
 	}
+	proxyFallbacks := map[string]Rule{}
 	for i, r := range c.Rules {
 		if len(r.Lists) == 0 {
 			p.add("rule %d names no lists", i)
+		}
+		if r.Action.Kind == ActionExit {
+			if first, ok := proxyFallbacks[r.Action.Exit]; ok && (first.Fallback != r.Fallback || first.FallbackExit != r.FallbackExit) {
+				p.add("rule %d: exit %q has another fallback in an earlier rule — one exit, one fallback", i, r.Action.Exit)
+			}
+			if e, ok := c.Exit(r.Action.Exit); ok && e.IsProxy() {
+				if _, seen := proxyFallbacks[r.Action.Exit]; !seen {
+					proxyFallbacks[r.Action.Exit] = r
+				}
+			}
 		}
 		for _, name := range r.Lists {
 			if _, ok := c.List(name); !ok {
@@ -235,18 +296,56 @@ func (c Config) validateRules(p *problems) {
 
 		switch r.Action.Kind {
 		case ActionExit:
-			if _, ok := c.Exit(r.Action.Exit); !ok {
+			exit, ok := c.Exit(r.Action.Exit)
+			if !ok {
 				p.add("rule %d: exit %q is not defined", i, r.Action.Exit)
 			}
-			if r.Fallback != ActionBlock {
-				p.add("rule %d: an exit needs fallback block — a dead exit must not become a direct way out", i)
+			c.validateFallback(p, i, r, exit)
+			if exit.IsProxy() {
+				c.validateProxyLists(p, i, r)
 			}
 		case ActionBlock, ActionDirect:
-			if r.Action.Exit != "" || r.Fallback != ActionUnknown {
+			if r.Action.Exit != "" || r.Fallback != ActionUnknown || r.FallbackExit != "" {
 				p.add("rule %d: exit and fallback belong to exit rules only", i)
 			}
 		default:
 			p.add("rule %d: action is not set", i)
+		}
+	}
+}
+
+// validateFallback checks what an exit rule falls back to: block, or — for a
+// proxy exit — a tunnel exit, whose own death blocks in turn. Never direct
+// (invariant I-2), never a proxy: a chain of fallbacks the kernel would have
+// to follow.
+func (c Config) validateFallback(p *problems, i int, r Rule, exit Exit) {
+	switch r.Fallback {
+	case ActionBlock:
+		if r.FallbackExit != "" {
+			p.add("rule %d: fallback block names no exit", i)
+		}
+	case ActionExit:
+		target, ok := c.Exit(r.FallbackExit)
+		switch {
+		case !exit.IsProxy():
+			p.add("rule %d: only a proxy exit falls back to another exit — a tunnel exit needs fallback block", i)
+		case !ok:
+			p.add("rule %d: fallback exit %q is not defined", i, r.FallbackExit)
+		case target.IsProxy():
+			p.add("rule %d: fallback exit %q is a proxy exit — fall back to a tunnel exit or block", i, r.FallbackExit)
+		}
+	default:
+		p.add("rule %d: an exit needs fallback block or exit:<tunnel> — a dead exit must not become a direct way out", i)
+	}
+}
+
+// validateProxyLists requires a proxy exit's rule to name domain lists only:
+// its relay sends a connection to the upstream by the name the client sent,
+// and a list of addresses has no names to tell its connections by.
+func (c Config) validateProxyLists(p *problems, i int, r Rule) {
+	for _, name := range r.Lists {
+		if l, ok := c.List(name); ok && l.HasAddressEntries() {
+			p.add("rule %d: list %q has addresses — a proxy exit takes domain lists only", i, name)
 		}
 	}
 }

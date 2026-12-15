@@ -455,3 +455,32 @@ func TestEgressOffKeepsGuard(t *testing.T) {
 		}
 	}
 }
+
+// A state with a proxy exit goes through the agent's own kernel path:
+// applied over a state without it and back, verified, its exit's death set
+// and read back through the health sets — a proxy exit's slot is dead the way
+// a tunnel's is.
+func TestApplyProxyExitState(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	plain, proxy := desired(t), testsupport.MustPlan(t, testsupport.ProxyPlanInput())
+	for _, want := range []netstate.State{plain, proxy, proxy, plain, proxy} {
+		if err := r.applier.Apply(ctx, want); err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		r.requireApplied(t, want)
+		if err := r.applier.Verify(ctx, want); err != nil {
+			t.Fatalf("Verify: %v", err)
+		}
+	}
+	dead := netstate.Health{DeadSlots: []int{1}, ResolverUp: true}
+	if err := r.applier.SetHealth(ctx, dead); err != nil {
+		t.Fatalf("SetHealth: %v", err)
+	}
+	if err := r.applier.VerifyHealth(ctx, dead); err != nil {
+		t.Fatalf("VerifyHealth: %v", err)
+	}
+	if err := r.applier.VerifyHealth(ctx, proxy.Health); err == nil {
+		t.Fatal("VerifyHealth took a dead proxy exit for a live one")
+	}
+}

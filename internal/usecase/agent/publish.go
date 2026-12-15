@@ -40,6 +40,9 @@ func (a *Agent) publish(ctx context.Context, configValid bool, statuses []exits.
 		snap.P2P.NDPI = a.cfg.P2P.Active() && a.cfg.P2P.NDPI.Enabled
 		snap.P2P.Connected, snap.P2P.Detections, snap.P2P.Peers, snap.P2P.Bans = st.Connected, st.Detections, st.Peers, st.Bans
 	}
+	if a.d.Proxies != nil {
+		snap.Proxies = a.d.Proxies.Stats()
+	}
 	if err := a.d.Metrics.Publish(snap); err != nil {
 		a.d.Log.Warn("publish metrics", "error", err)
 	}

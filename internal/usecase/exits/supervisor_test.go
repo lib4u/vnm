@@ -71,8 +71,16 @@ func (d *device) Remove(_ context.Context, iface string) error {
 	return nil
 }
 
-// prober passes or fails every probe, or cannot make it at all.
-type prober struct{ ok, unknown bool }
+// prober passes or fails every probe, or cannot make it at all; for a proxy
+// exit, down means its relay does not serve.
+type prober struct{ ok, unknown, down bool }
+
+func (p *prober) Ready(policy.Exit) error {
+	if p.down {
+		return errors.New("relay not serving")
+	}
+	return nil
+}
 
 func (p *prober) Probe(context.Context, policy.Exit) error {
 	switch {
@@ -99,18 +107,20 @@ type rig struct {
 	dev   *device
 	renew *renewer
 	probe *prober
+	// proxy probes the proxy exits.
+	proxy *prober
 	sup   *exits.Supervisor
 	cfg   policy.Config
 	now   time.Time
 }
 
 func newRig() *rig {
-	r := &rig{dev: newDevice(), renew: &renewer{}, probe: &prober{ok: true}, cfg: testsupport.Policy(), now: time.Unix(0, 0)}
+	r := &rig{dev: newDevice(), renew: &renewer{}, probe: &prober{ok: true}, proxy: &prober{ok: true}, cfg: testsupport.Policy(), now: time.Unix(0, 0)}
 	r.cfg.Exits[0].Endpoints = []netip.AddrPort{
 		netip.MustParseAddrPort("162.159.192.1:2408"),
 		netip.MustParseAddrPort("162.159.192.1:500"),
 	}
-	r.sup = exits.NewSupervisor(r.dev, r.probe, r.renew, func() time.Time { return r.now })
+	r.sup = exits.NewSupervisor(r.dev, r.probe, r.proxy, r.renew, func() time.Time { return r.now })
 	return r
 }
 

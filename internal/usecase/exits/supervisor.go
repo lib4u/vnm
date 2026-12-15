@@ -52,6 +52,13 @@ type Prober interface {
 	Probe(ctx context.Context, e policy.Exit) error
 }
 
+// ProxyProber checks a proxy exit: Ready says, cheaply, whether its relay
+// serves at all; Probe goes through its upstream.
+type ProxyProber interface {
+	Prober
+	Ready(e policy.Exit) error
+}
+
 // Status is an exit's state after a check.
 type Status struct {
 	Name string
@@ -68,13 +75,20 @@ type Status struct {
 	Renewed bool
 }
 
+// ProxyProbeEvery is how often a live proxy exit is probed. Its probe goes
+// through the upstream, which bills by the byte, so it is probed less often
+// than a tunnel; a dead one is probed on every check, to come back soon.
+const ProxyProbeEvery = time.Minute
+
 // Supervisor checks and heals every exit of the policy.
 type Supervisor struct {
 	dev   Device
 	probe Prober
-	renew Renewer
-	now   func() time.Time
-	exits map[string]*tracked
+	// proxyProbe checks a proxy exit: its relay, and through its upstream.
+	proxyProbe ProxyProber
+	renew      Renewer
+	now        func() time.Time
+	exits      map[string]*tracked
 	// retiring are interfaces of dropped exits whose removal failed.
 	retiring []string
 }
@@ -91,11 +105,16 @@ type tracked struct {
 	handshook time.Time
 	// renewed is when its renew command last ran.
 	renewed time.Time
+	// probed is when a proxy exit was last probed, probeOK whether that probe
+	// passed.
+	probed  time.Time
+	probeOK bool
 }
 
-// NewSupervisor returns a Supervisor. now is the clock, injected for tests.
-func NewSupervisor(dev Device, probe Prober, renew Renewer, now func() time.Time) *Supervisor {
-	return &Supervisor{dev: dev, probe: probe, renew: renew, now: now, exits: map[string]*tracked{}}
+// NewSupervisor returns a Supervisor. probe checks tunnel exits, proxyProbe
+// proxy exits; now is the clock, injected for tests.
+func NewSupervisor(dev Device, probe Prober, proxyProbe ProxyProber, renew Renewer, now func() time.Time) *Supervisor {
+	return &Supervisor{dev: dev, probe: probe, proxyProbe: proxyProbe, renew: renew, now: now, exits: map[string]*tracked{}}
 }
 
 // Check runs one health check of every exit, performs the recovery actions due
@@ -108,7 +127,11 @@ func (s *Supervisor) Check(ctx context.Context, cfg policy.Config) ([]Status, er
 	exits := cfg.ExitsBySlot()
 	statuses := make([]Status, 0, len(exits))
 	for _, e := range exits {
-		st, err := s.check(ctx, e)
+		check := s.check
+		if e.IsProxy() {
+			check = s.checkProxy
+		}
+		st, err := check(ctx, e)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("exit %q: %w", e.Name, err))
 		}
@@ -124,10 +147,12 @@ func (s *Supervisor) Check(ctx context.Context, cfg policy.Config) ([]Status, er
 // the exit of the same name may already track a new interface.
 func (s *Supervisor) forget(ctx context.Context, cfg policy.Config) []error {
 	for name, t := range s.exits {
-		if e, ok := cfg.Exit(name); ok && e.Iface == t.exit.Iface {
+		if e, ok := cfg.Exit(name); ok && e.Iface == t.exit.Iface && e.Kind == t.exit.Kind {
 			continue
 		}
-		s.retiring = append(s.retiring, t.exit.Iface)
+		if !t.exit.IsProxy() {
+			s.retiring = append(s.retiring, t.exit.Iface)
+		}
 		delete(s.exits, name)
 	}
 	var errs []error
@@ -207,6 +232,41 @@ func (s *Supervisor) check(ctx context.Context, e policy.Exit) (Status, error) {
 	return t.last, errors.Join(errs...)
 }
 
+// checkProxy checks a proxy exit: it has no interface to read or heal, so
+// its probe through the upstream alone decides, with the thresholds of a
+// tunnel's. Its relay serving is checked on every pass; a live one whose
+// last probe passed is probed through the upstream once per ProxyProbeEvery,
+// its verdict standing in between; after a failed check it is probed on every
+// check, so a dead upstream is declared dead in three checks.
+func (s *Supervisor) checkProxy(ctx context.Context, e policy.Exit) (Status, error) {
+	t := s.track(e)
+	// The relay is checked on every pass: a stopped one refuses connections
+	// at once, whatever the last probe through the upstream said.
+	err := s.proxyProbe.Ready(e)
+	if err == nil && t.checked && t.last.Healthy && t.probeOK && s.now().Sub(t.probed) < ProxyProbeEvery {
+		return t.unchanged(), nil
+	}
+	if err == nil {
+		err = s.proxyProbe.Probe(ctx, e)
+	}
+	if errors.Is(err, ErrProbeUnknown) {
+		return t.unchanged(), err
+	}
+	t.probed, t.probeOK = s.now(), err == nil
+	check := Check{LinkUp: true, ProbeOnly: true, ProbeOK: err == nil}
+	var v Verdict
+	if !t.checked {
+		// An agent restart over a working upstream trusts it at once, as it
+		// does a tunnel that outlived it.
+		v = t.monitor.Adopt(s.now(), check)
+	} else {
+		v = t.monitor.Observe(s.now(), check)
+	}
+	t.checked = true
+	t.last = Status{Name: e.Name, Slot: e.Slot, Present: true, Healthy: v.Healthy, Changed: v.Changed, Alert: v.Alert}
+	return t.last, nil
+}
+
 func (s *Supervisor) act(ctx context.Context, t *tracked, action Action) error {
 	switch action {
 	case ActionResetPeer:
@@ -264,7 +324,15 @@ func (t *tracked) currentEndpoint() netip.AddrPort {
 }
 
 func sameExit(a, b policy.Exit) bool {
-	return a.Slot == b.Slot && a.Iface == b.Iface && a.Conf == b.Conf && slices.Equal(a.Endpoints, b.Endpoints)
+	return a.Kind == b.Kind && a.Slot == b.Slot && a.Iface == b.Iface && a.Conf == b.Conf &&
+		slices.Equal(a.Endpoints, b.Endpoints) && sameProxy(a.Proxy, b.Proxy)
+}
+
+func sameProxy(a, b *policy.ProxyExit) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func wrap(what string, err error) error {

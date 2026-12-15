@@ -386,3 +386,103 @@ func TestPlanWithoutDomainListsRunsNoResolver(t *testing.T) {
 		t.Fatalf("resolver planned without domain lists: %+v, failover %+v", s.DNS, s.Classify.Failover)
 	}
 }
+
+// A proxy exit takes its list's IPv4 by its slot's mark, keeps its slot's
+// rules — what is not redirected is unreachable — and never gets a route; its
+// kernel side carries the port and the fallback verdict. IPv6 of its list is
+// blocked and its AAAA dropped, as for a tunnel exit.
+func TestPlanProxyExit(t *testing.T) {
+	s := plan(t, testsupport.ProxyPlanInput())
+
+	if got := decisionFor(t, s, "ai_d4").Verdict; got != netstate.VerdictExit(1) {
+		t.Fatalf("ai_d4 verdict = %+v, want the proxy exit's slot 1", got)
+	}
+	if got := decisionFor(t, s, "ai_d6").Verdict; got != netstate.VerdictBlock {
+		t.Fatalf("ai_d6 verdict = %+v, want block", got)
+	}
+	var proxy *netstate.Exit
+	for i, e := range s.Classify.Exits {
+		if e.Slot == 1 {
+			proxy = &s.Classify.Exits[i]
+		}
+	}
+	if proxy == nil || proxy.Proxy == nil || proxy.Iface != "" {
+		t.Fatalf("exits = %+v, want a proxy exit in slot 1", s.Classify.Exits)
+	}
+	if *proxy.Proxy != (netstate.ProxyExit{Port: testsupport.ProxyListen, Fallback: netstate.VerdictExit(0)}) {
+		t.Fatalf("proxy exit = %+v, want port %d falling back to warp", *proxy.Proxy, testsupport.ProxyListen)
+	}
+	warpRules, proxyRules := netstate.ExitRules(0), netstate.ExitRules(1)
+	if want := append(warpRules[:], proxyRules[:]...); !reflect.DeepEqual(s.Rules, want) {
+		t.Fatalf("rules = %+v, want both slots' rules %+v", s.Rules, want)
+	}
+	if len(s.Routes) != 1 || s.Routes[0].Dev != "warp" {
+		t.Fatalf("routes = %+v, want warp's alone", s.Routes)
+	}
+	for _, d := range s.DNS.Sets {
+		if d.Set4 == "ai_d4" && !d.NoAAAA {
+			t.Fatalf("the proxy exit's list must drop AAAA: %+v", d)
+		}
+	}
+}
+
+// A proxy exit falling back to block, or one no rule uses, takes block while
+// dead; its health is reported in the dead slots like a tunnel's.
+func TestPlanProxyExitFallbackAndHealth(t *testing.T) {
+	in := testsupport.ProxyPlanInput()
+	in.Policy.Rules[1].Fallback, in.Policy.Rules[1].FallbackExit = policy.ActionBlock, ""
+	in.Exits["aiproxy"] = planner.ExitStatus{Present: true, Healthy: false}
+	s := plan(t, in)
+	for _, e := range s.Classify.Exits {
+		if e.Proxy != nil && e.Proxy.Fallback != netstate.VerdictBlock {
+			t.Fatalf("fallback = %+v, want block", e.Proxy.Fallback)
+		}
+	}
+	if !slices.Equal(s.Health.DeadSlots, []int{1}) {
+		t.Fatalf("dead slots = %v, want the proxy exit's", s.Health.DeadSlots)
+	}
+}
+
+// While the resolver is down, IPv4 no list matched fails over to the first
+// exit that is not a proxy exit: a proxy exit relays only what it can name,
+// and would take every address of the node.
+func TestPlanFailoverSkipsProxyExit(t *testing.T) {
+	s := plan(t, testsupport.ProxyPlanInput())
+	if s.Classify.Failover != netstate.VerdictExit(0) {
+		t.Fatalf("failover = %+v, want warp's exit, never the proxy exit's", s.Classify.Failover)
+	}
+}
+
+// Tunnel clients' encrypted DNS is refused only where a resolver runs; the
+// DoH resolvers become single-address prefixes.
+func TestPlanEncryptedDNSRefusal(t *testing.T) {
+	in := input()
+	in.Policy.DNS.RefuseEncrypted = true
+	in.Policy.DNS.DoHResolvers = []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("2606:4700:4700::1111"), netip.MustParseAddr("::ffff:8.8.8.8")}
+	s := plan(t, in)
+	want := []netip.Prefix{netip.MustParsePrefix("1.1.1.1/32"), netip.MustParsePrefix("8.8.8.8/32"), netip.MustParsePrefix("2606:4700:4700::1111/128")}
+	if !s.Classify.RefuseEncrypted || !reflect.DeepEqual(s.Classify.DoHResolvers, want) {
+		t.Fatalf("refusal = %v %v, want %v", s.Classify.RefuseEncrypted, s.Classify.DoHResolvers, want)
+	}
+	in.Policy.Mode = policy.ModeOff
+	in.Policy.Guard.Mode = policy.ModeEnforce
+	if s := plan(t, in); s.Classify.RefuseEncrypted {
+		t.Fatal("encrypted DNS refused with the egress off")
+	}
+}
+
+// With the proxy exit's rule the only one over domain lists, IPv4 is failed
+// over to the proxy exit's fallback while the resolver is down — never left
+// without failover, and never sent to the proxy exit itself.
+func TestPlanFailoverTakesTheProxyFallback(t *testing.T) {
+	in := testsupport.ProxyPlanInput()
+	in.Policy.Rules[0].Lists = []string{"ru_ip"} // RU by addresses only
+	delete(in.Domains, "ru_suffix")
+	if s := plan(t, in); s.Classify.Failover != netstate.VerdictExit(0) {
+		t.Fatalf("failover = %+v, want the proxy exit's fallback, warp", s.Classify.Failover)
+	}
+	in.Policy.Rules[1].Fallback, in.Policy.Rules[1].FallbackExit = policy.ActionBlock, ""
+	if s := plan(t, in); s.Classify.Failover != netstate.VerdictBlock {
+		t.Fatalf("failover = %+v, want block, the proxy exit's fallback", s.Classify.Failover)
+	}
+}

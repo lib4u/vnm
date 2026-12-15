@@ -62,8 +62,10 @@ type Deps struct {
 	Metrics   Metrics
 	// P2P is optional: without it nDPI's verdicts are not acted on.
 	P2P P2PWatch
-	Log *slog.Logger
-	Now func() time.Time
+	// Proxies is optional: without it no proxy exit relays anything.
+	Proxies Proxies
+	Log     *slog.Logger
+	Now     func() time.Time
 	// Build is the agent's version; the state it plans carries it.
 	Build     string
 	Intervals Intervals
@@ -211,6 +213,8 @@ func (a *Agent) Reconcile(ctx context.Context) {
 		return
 	}
 	a.checkLists()
+	// Before the check: a proxy exit is healthy only while its relay serves.
+	a.updateProxies()
 	statuses, err := a.d.Exits.Check(ctx, a.cfg)
 	if err != nil {
 		a.d.Log.Warn("exit check", "error", err)
@@ -225,6 +229,8 @@ func (a *Agent) Reconcile(ctx context.Context) {
 	}
 	a.retireExits(ctx)
 	a.policyErr = a.converge(ctx, statuses)
+	// Again after converge: the relays take the domains it resolved.
+	a.updateProxies()
 	if a.policyErr != nil && ctx.Err() == nil {
 		// A pass cut short by shutdown is not a failure worth an error line.
 		a.d.Log.Error("reconcile", "error", a.policyErr)
@@ -251,7 +257,9 @@ func (a *Agent) start() {
 	}
 	a.applied = &last
 	for _, e := range last.Classify.Exits {
-		a.retire = append(a.retire, e.Iface)
+		if e.Proxy == nil {
+			a.retire = append(a.retire, e.Iface)
+		}
 	}
 }
 
@@ -270,6 +278,66 @@ func (a *Agent) retireExits(ctx context.Context) {
 		a.d.Log.Info("interface of a retired exit removed", "iface", iface)
 		return true
 	})
+}
+
+// updateProxies makes the relays serve the policy's proxy exits while the
+// egress is on, and none while it is off. A relay with no upstream refuses
+// its connections; its probe then declares the exit dead, and the kernel
+// hands new connections to the fallback. Until the lists resolve a relay
+// knows no domain and passes everything to its fallback.
+func (a *Agent) updateProxies() {
+	if a.d.Proxies == nil {
+		return
+	}
+	var routes []ProxyRoute
+	if a.cfg.EgressActive() {
+		for _, e := range a.cfg.Exits {
+			if !e.IsProxy() {
+				continue
+			}
+			if applied, ok := a.appliedProxy(e); ok {
+				routes = append(routes, a.proxyRoute(e, applied))
+			}
+		}
+	}
+	if err := a.d.Proxies.Update(routes); err != nil {
+		a.d.Log.Warn("proxy exit relays", "error", err)
+	}
+}
+
+// appliedProxy is the proxy exit in the exit's slot as the applied state
+// serves it. A relay listens only behind its own rules, on the port they
+// redirect to and with the fallback they hand over to — not the config's,
+// which may not be applied yet.
+func (a *Agent) appliedProxy(e policy.Exit) (netstate.Exit, bool) {
+	if a.applied == nil {
+		return netstate.Exit{}, false
+	}
+	for _, x := range a.applied.Classify.Exits {
+		if x.Proxy != nil && x.Slot == e.Slot {
+			return x, true
+		}
+	}
+	return netstate.Exit{}, false
+}
+
+// proxyRoute is a proxy exit's relay route: the domains of the lists its
+// rules name, and the port and fallback the applied state gives it.
+func (a *Agent) proxyRoute(e policy.Exit, applied netstate.Exit) ProxyRoute {
+	served := e
+	served.Proxy = &policy.ProxyExit{Listen: applied.Proxy.Port, UpstreamFile: e.Proxy.UpstreamFile}
+	route := ProxyRoute{Exit: served}
+	for _, r := range a.cfg.Rules {
+		if r.Action.Kind == policy.ActionExit && r.Action.Exit == e.Name {
+			for _, list := range r.Lists {
+				route.Domains = append(route.Domains, a.domains[list]...)
+			}
+		}
+	}
+	if fb := applied.Proxy.Fallback; fb != netstate.VerdictBlock {
+		route.Fallback = fb.Bypassing()
+	}
+	return route
 }
 
 // loadConfig reads the policy. A bad file keeps the last valid policy in

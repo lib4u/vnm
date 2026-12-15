@@ -128,6 +128,10 @@ func Render(s agent.Snapshot) string {
 		fmt.Fprintf(&b, "vnm_resolver_udp_dropped_total %d\n", s.Resolver.UDPDropped)
 	}
 
+	if len(s.Proxies) > 0 {
+		renderProxies(&b, metric, s.Proxies)
+	}
+
 	metric("vnm_connections_total", "Connections matched by each classification counter.", "counter")
 	for _, name := range sortedKeys(s.Counters) {
 		fmt.Fprintf(&b, "vnm_connections_total{counter=%q} %d\n", name, s.Counters[name])
@@ -140,6 +144,38 @@ func Render(s agent.Snapshot) string {
 	metric("vnm_last_reconcile_timestamp_seconds", "When the last reconcile pass ran.", "gauge")
 	fmt.Fprintf(&b, "vnm_last_reconcile_timestamp_seconds %d\n", s.LastReconcile.Unix())
 	return b.String()
+}
+
+// renderProxies writes what the proxy exits relayed.
+func renderProxies(b *strings.Builder, metric func(name, help, typ string), proxies map[string]agent.ProxyStats) {
+	names := sortedKeys(proxies)
+	metric("vnm_proxy_connections_total", "Connections a proxy exit accepted since the agent started.", "counter")
+	for _, n := range names {
+		fmt.Fprintf(b, "vnm_proxy_connections_total{exit=%q} %d\n", n, proxies[n].Connections)
+	}
+	metric("vnm_proxy_active", "Connections a proxy exit relays now.", "gauge")
+	for _, n := range names {
+		fmt.Fprintf(b, "vnm_proxy_active{exit=%q} %d\n", n, proxies[n].Active)
+	}
+	metric("vnm_proxy_relayed_total", "Connections sent to the upstream: they named a domain of the exit's lists.", "counter")
+	for _, n := range names {
+		fmt.Fprintf(b, "vnm_proxy_relayed_total{exit=%q} %d\n", n, proxies[n].Relayed)
+	}
+	metric("vnm_proxy_passed_total", "Connections passed to the exit's fallback: they named no domain of its lists.", "counter")
+	for _, n := range names {
+		fmt.Fprintf(b, "vnm_proxy_passed_total{exit=%q} %d\n", n, proxies[n].Passed)
+	}
+	metric("vnm_proxy_failures_total", "Connections a proxy exit neither relayed nor passed, by reason.", "counter")
+	for _, n := range names {
+		for _, reason := range sortedKeys(proxies[n].Failures) {
+			fmt.Fprintf(b, "vnm_proxy_failures_total{exit=%q,reason=%q} %d\n", n, reason, proxies[n].Failures[reason])
+		}
+	}
+	metric("vnm_proxy_bytes_total", "Bytes a proxy exit relayed through its upstream: up is what clients sent, down what came back.", "counter")
+	for _, n := range names {
+		fmt.Fprintf(b, "vnm_proxy_bytes_total{exit=%q,direction=\"up\"} %d\n", n, proxies[n].BytesUp)
+		fmt.Fprintf(b, "vnm_proxy_bytes_total{exit=%q,direction=\"down\"} %d\n", n, proxies[n].BytesDown)
+	}
 }
 
 func boolValue(v bool) int {

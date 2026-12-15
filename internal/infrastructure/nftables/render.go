@@ -26,6 +26,7 @@ package nftables
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"github.com/lib4u/vnm/internal/domain/netstate"
@@ -49,12 +50,16 @@ const (
 	setDeadExits = "dead_exits"
 	setDNSPorts  = "dns_ports"
 	setFailover  = "failover"
+	setDoH4      = "doh4"
+	setDoH6      = "doh6"
 	listPrefix   = "l_"
 
 	counterListenBypass = "listen_bypass"
 	counterBlocked      = "blocked"
 	counterExitDown     = "exit_down"
 	counterFailover     = "resolver_failover"
+	counterProxyRefused = "proxy_refused"
+	counterEncryptedDNS = "encrypted_dns"
 )
 
 // Render returns the definition of the agent's table for a state, less its
@@ -77,6 +82,9 @@ func render(s netstate.State, f Features) string {
 	}
 	if len(c.Exits) > 0 {
 		renderExits(w)
+	}
+	if c.Classifies() && len(proxyExits(c.Exits)) > 0 {
+		renderProxies(w, c)
 	}
 	if c.DNSPort != 0 {
 		renderDNS(w, c)
@@ -134,6 +142,11 @@ func renderSets(w *writer, c netstate.Classify) {
 	w.set(setDeadExits, "mark", "", nil)
 	w.set(setDNSPorts, "inet_service", "", nil)
 	w.set(setFailover, "nf_proto", "", nil)
+	if c.DNSPort != 0 && c.RefuseEncrypted {
+		doh4, doh6 := netstate.SplitByFamily(c.DoHResolvers)
+		w.set(setDoH4, "ipv4_addr", "interval", prefixes(doh4))
+		w.set(setDoH6, "ipv6_addr", "interval", prefixes(doh6))
+	}
 
 	for _, s := range c.Sets {
 		// A dynamic set holds single addresses the resolver adds. They carry no
@@ -163,6 +176,12 @@ func counters(s netstate.State) []string {
 	if s.Classify.HasFailover() {
 		names = append(names, counterFailover)
 	}
+	if s.Classify.Classifies() && len(proxyExits(s.Classify.Exits)) > 0 {
+		names = append(names, counterProxyRefused)
+	}
+	if s.Classify.DNSPort != 0 && s.Classify.RefuseEncrypted {
+		names = append(names, counterEncryptedDNS)
+	}
 	for _, r := range s.Guard.Rules {
 		names = append(names, r.Counter)
 	}
@@ -190,14 +209,20 @@ func renderDecide(w *writer, c netstate.Classify) {
 	w.line(2, "meta mark & %s == %s ct mark set %s return", mark(netstate.BypassBit), mark(netstate.BypassBit), direct)
 	w.line(2, "ip daddr @%s ct mark set %s return", setExempt4, direct)
 	w.line(2, "ip6 daddr @%s ct mark set %s return", setExempt6, direct)
+	proxies := proxyExits(c.Exits)
 	for _, d := range c.Decisions {
 		verdict := d.Verdict.Mark
 		if c.Observe {
 			// Observe counts the decision and changes nothing (ТЗ §8).
 			verdict = netstate.MarkDirect
 		}
-		w.line(2, "%s daddr @%s %sct mark set %s return",
-			addrKeyword(d.Family), SetName(d.Set), w.count(d.Counter), mark(verdict))
+		next := "return"
+		if p, ok := proxies[verdict]; ok {
+			// A dead proxy exit hands new connections to its fallback.
+			next = "goto " + proxyFallbackChain(p.Slot)
+		}
+		w.line(2, "%s daddr @%s %sct mark set %s %s",
+			addrKeyword(d.Family), SetName(d.Set), w.count(d.Counter), mark(verdict), next)
 	}
 	if c.HasFailover() {
 		// While the resolver does not answer (the health fills the set), IPv4
@@ -213,9 +238,12 @@ func renderDecide(w *writer, c netstate.Classify) {
 
 // renderClassify writes the base chains that classify connections.
 func renderClassify(w *writer, c netstate.Classify) {
+	// Only tunnel exits route by the packet mark. A proxy exit's mark stays on
+	// the connection: on a local packet it would reroute into the slot's empty
+	// table, and the packet would be dropped before NAT redirects it.
 	restore := ""
-	if len(c.Exits) > 0 {
-		restore = fmt.Sprintf("ct direction original ct mark %s meta mark set ct mark", exitMarks(c.Exits))
+	if tunnels := tunnelExits(c.Exits); len(tunnels) > 0 {
+		restore = fmt.Sprintf("ct direction original ct mark %s meta mark set ct mark", exitMarks(tunnels))
 	}
 
 	w.line(1, "chain prerouting {")
@@ -268,6 +296,92 @@ func renderExits(w *writer) {
 // dstnatPriority is the standard priority of destination NAT.
 const dstnatPriority = -100
 
+// renderProxies writes what proxy exits need (policy.ExitProxy). A connection
+// decided for one is redirected to the agent's port — from a downstream
+// interface and from the node itself; decisions are taken at mangle priority,
+// before NAT, so the first packet already carries the mark. Anything but TCP
+// decided for one is refused, so QUIC falls back to TCP. A dead one hands new
+// connections to its fallback (renderDecide). Its port takes only redirected
+// connections: it must never become an open relay.
+func renderProxies(w *writer, c netstate.Classify) {
+	exits := proxyList(c.Exits)
+	for _, e := range exits {
+		w.line(1, "chain %s {", proxyFallbackChain(e.Slot))
+		w.line(2, "ct mark @%s ct mark set %s", setDeadExits, mark(e.Proxy.Fallback.Mark))
+		w.line(1, "}")
+	}
+
+	w.line(1, "chain proxy_redirect {")
+	w.line(2, "type nat hook prerouting priority dstnat; policy accept;")
+	// DNS is the resolver's, whatever the address: its redirect sits at the
+	// same priority.
+	redirect := func() {
+		for _, e := range exits {
+			w.line(2, "ct mark %s tcp dport != %d redirect to :%d", mark(netstate.ExitMark(e.Slot)), dnsPort, e.Proxy.Port)
+		}
+	}
+	redirect()
+	w.line(1, "}")
+	w.line(1, "chain proxy_local {")
+	w.line(2, "type nat hook output priority %d; policy accept;", dstnatPriority)
+	redirect()
+	w.line(1, "}")
+
+	// Whatever was decided for a proxy exit and no redirect took — anything
+	// but TCP, DNS the resolver's redirect did not take — is refused: its mark
+	// routes nowhere, and it would leave directly. On output the filter hook
+	// runs after NAT, so a redirected connection already carries the flag.
+	refuse := func() {
+		for _, e := range exits {
+			m := mark(netstate.ExitMark(e.Slot))
+			w.line(2, "ct direction original ct mark %s ct status & dnat == 0 meta l4proto tcp %sreject with tcp reset", m, w.count(counterProxyRefused))
+			w.line(2, "ct direction original ct mark %s ct status & dnat == 0 %sreject with icmpx admin-prohibited", m, w.count(counterProxyRefused))
+		}
+	}
+	w.line(1, "chain proxy_refuse_forward {")
+	w.line(2, "type filter hook forward priority filter; policy accept;")
+	refuse()
+	w.line(1, "}")
+	w.line(1, "chain proxy_refuse_output {")
+	w.line(2, "type filter hook output priority filter; policy accept;")
+	refuse()
+	w.line(1, "}")
+
+	ports := make([]string, 0, len(exits))
+	for _, e := range exits {
+		ports = append(ports, fmt.Sprint(e.Proxy.Port))
+	}
+	// Only what the redirect sent may reach the port, from any interface —
+	// loopback and tunnel addresses included; the relay checks the same.
+	w.line(1, "chain proxy_guard {")
+	w.line(2, "type filter hook input priority filter; policy accept;")
+	w.line(2, "tcp dport { %s } ct status & dnat == 0 drop", strings.Join(ports, ", "))
+	w.line(1, "}")
+}
+
+// proxyFallbackChain is the chain that hands a dead proxy exit's new
+// connections to its fallback.
+func proxyFallbackChain(slot int) string { return fmt.Sprintf("proxy_fallback_%d", slot) }
+
+// proxyExits are the proxy exits keyed by their mark.
+func proxyExits(exits []netstate.Exit) map[uint32]netstate.Exit {
+	out := map[uint32]netstate.Exit{}
+	for _, e := range proxyList(exits) {
+		out[netstate.ExitMark(e.Slot)] = e
+	}
+	return out
+}
+
+// proxyList are the proxy exits, in the given order.
+func proxyList(exits []netstate.Exit) []netstate.Exit {
+	return slices.DeleteFunc(slices.Clone(exits), func(e netstate.Exit) bool { return e.Proxy == nil })
+}
+
+// tunnelExits are the exits with an interface, in the given order.
+func tunnelExits(exits []netstate.Exit) []netstate.Exit {
+	return slices.DeleteFunc(slices.Clone(exits), func(e netstate.Exit) bool { return e.Proxy != nil })
+}
+
 // renderDNS sends DNS to the resolver, so the addresses of listed domains reach
 // its sets (ТЗ §5): the queries of downstream clients and of the host itself,
 // except the resolver's own upstream queries. The redirect matches only while
@@ -293,6 +407,37 @@ func renderDNS(w *writer, c netstate.Classify) {
 	w.line(1, "chain dns_guard {")
 	w.line(2, "type filter hook input priority filter; policy accept;")
 	w.line(2, "iifname @%s meta l4proto { tcp, udp } th dport %d drop", setUplinks, c.DNSPort)
+	w.line(1, "}")
+	if c.RefuseEncrypted {
+		renderEncryptedDNS(w, c)
+	}
+}
+
+// dotPort is the port of DNS over TLS and over QUIC.
+const dotPort = 853
+
+// renderEncryptedDNS refuses tunnel clients' encrypted DNS: it goes past the
+// resolver, and the domain lists would never learn its addresses. TCP gets a
+// reset and anything else an ICMP error, so the client falls back to plain
+// DNS at once instead of waiting for a timeout. Observe counts and refuses
+// nothing. The node's own processes are left alone: an Xray profile may
+// resolve over DoH itself.
+func renderEncryptedDNS(w *writer, c netstate.Classify) {
+	refuse := func(match string) {
+		if c.Observe {
+			w.line(2, "%s %sreturn", match, w.count(counterEncryptedDNS))
+			return
+		}
+		w.line(2, "%s meta l4proto tcp %sreject with tcp reset", match, w.count(counterEncryptedDNS))
+		w.line(2, "%s %sreject with icmpx admin-prohibited", match, w.count(counterEncryptedDNS))
+	}
+	w.line(1, "chain dns_encrypted {")
+	w.line(2, "type filter hook forward priority filter; policy accept;")
+	w.line(2, "iifname @%s return", setUplinks)
+	w.line(2, "iifname @%s return", setExits)
+	refuse(fmt.Sprintf("meta l4proto { tcp, udp } th dport %d", dotPort))
+	refuse("ip daddr @" + setDoH4 + " meta l4proto { tcp, udp } th dport 443")
+	refuse("ip6 daddr @" + setDoH6 + " meta l4proto { tcp, udp } th dport 443")
 	w.line(1, "}")
 }
 
@@ -433,7 +578,7 @@ func exitMarks(exits []netstate.Exit) string {
 
 func exitIfaces(exits []netstate.Exit) []string {
 	out := make([]string, 0, len(exits))
-	for _, e := range exits {
+	for _, e := range tunnelExits(exits) {
 		out = append(out, e.Iface)
 	}
 	return out
