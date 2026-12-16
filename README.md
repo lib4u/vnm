@@ -145,7 +145,7 @@ ssh root@NODE 'vnm p2p enforce -auto-rollback 5m'   # проверить сер�
 
 ## Требования
 
-- Ubuntu **22.04 / 24.04 / 26.04**, Debian **12 / 13** или AlmaLinux **9 / 10**, архитектура **amd64**. На других ОС
+- Ubuntu **22.04 / 24.04 / 26.04**, Debian **12 / 13** или AlmaLinux **8 / 9 / 10**, архитектура **amd64**. На других ОС
   установщик отказывает, ничего не меняя (Ubuntu 20.04 не поддерживается: старый nftables).
 - root, systemd, ядро с WireGuard (для выхода WARP).
 - Хотя бы один SSH-ключ в `authorized_keys` root, если ставится base (без ключа base откажет,
