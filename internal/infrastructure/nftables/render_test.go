@@ -217,3 +217,39 @@ func TestScriptLoadsIntoKernel(t *testing.T) {
 		}
 	}
 }
+
+// A connection the relay passes on carries the pass bit: every decision that
+// sends to a proxy exit lets it through, every other decision still applies —
+// it leaves the way the rest of the policy sends it, not the proxy's way.
+func TestRenderPassBitSkipsProxyDecisionsOnly(t *testing.T) {
+	out := nftables.Render(plannedProxy(t))
+	decide := out[strings.Index(out, "chain decide {"):]
+	decide = decide[:strings.Index(decide, "\n\t}")]
+	guard := "meta mark & 0x00020000 == 0 "
+	proxy := "ct mark set 0x0000ca6d"
+	var proxied, others int
+	for _, l := range strings.Split(decide, "\n") {
+		l = strings.TrimSpace(l)
+		if !strings.Contains(l, " daddr @") {
+			continue
+		}
+		switch {
+		case strings.Contains(l, proxy):
+			proxied++
+			if !strings.HasPrefix(l, guard) {
+				t.Errorf("proxy decision without the pass guard: %q", l)
+			}
+		default:
+			others++
+			if strings.Contains(l, guard) {
+				t.Errorf("non-proxy decision skips passed connections: %q", l)
+			}
+		}
+	}
+	if proxied == 0 || others == 0 {
+		t.Fatalf("want proxy and other decisions, got %d and %d:\n%s", proxied, others, decide)
+	}
+	if strings.Contains(nftables.Render(planned(t, policy.ModeEnforce)), guard) {
+		t.Error("a policy without a proxy exit renders the pass guard")
+	}
+}

@@ -194,11 +194,12 @@ type ProxyRoute struct {
 	// Domains are the resolved domains of the lists its rules name: a
 	// connection whose name one of them covers goes to the upstream.
 	Domains []string
-	// Fallback is the socket mark a connection that names no such domain is
-	// passed on with — its fallback exit's, with the bypass bit; zero when
-	// it falls back to block, and the connection is refused. Google, like
-	// any CDN, serves many names on each address the lists resolve to: those
-	// leave the way they did before the proxy exit.
+	// Fallback is the socket mark a connection for such a domain leaves with
+	// when the upstream cannot take it — its fallback exit's, with the bypass
+	// bit; zero when it falls back to block, and the connection is refused.
+	// A connection naming no such domain is not the fallback's: Google, like
+	// any CDN, serves many names on each address the lists resolve to, and
+	// those leave the way the rest of the policy sends them (netstate.PassBit).
 	Fallback uint32
 }
 

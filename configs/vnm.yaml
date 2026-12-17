@@ -62,7 +62,10 @@ exits:
   # A proxy exit relays TCP to an upstream HTTP proxy by the name the client
   # sent (TLS server name, HTTP Host): an upstream reaching the internet over
   # IPv6 only resolves it itself. Anything but TCP bound for it is refused, so
-  # QUIC falls back to TCP. Its rule falls back to block or to a tunnel exit:
+  # QUIC falls back to TCP. Other names on the same addresses (a CDN serves
+  # many) leave the way the rest of the policy sends them. Its rule falls back
+  # — for its own names, while the upstream cannot take them — to block or to
+  # a tunnel exit:
   #   - lists: [some_list]
   #     action: exit:upstream
   #     fallback: exit:warp

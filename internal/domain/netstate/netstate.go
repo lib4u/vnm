@@ -37,6 +37,13 @@ const (
 	// agent's business.
 	BypassBit uint32 = 0x10000
 
+	// PassBit is how a proxy exit's relay hands on a connection whose name no
+	// domain of the exit's lists covers: its socket carries this bit, and the
+	// connection is classified with the decisions that send to a proxy exit
+	// skipped — it leaves the way the rest of the policy sends it, as it did
+	// before the proxy exit (an address of a CDN serves many names).
+	PassBit uint32 = 0x20000
+
 	// ExitMarkMask is the part of a mark the exit rules compare. The bypass
 	// bit lies outside it, so a socket can carry both: it then reaches the exit
 	// without being classified — which is what the exit's own health probe

@@ -123,7 +123,8 @@ func run(t *testing.T, name string, args ...string) {
 }
 
 // stand brings up the site on a dummy interface and the redirect a proxy
-// exit's rules make for the node's own connections, the bypass bit excepted.
+// exit's rules make for the node's own connections — the bypass bit excepted,
+// and the pass bit, which skips the proxy decisions.
 func stand(t *testing.T) {
 	t.Helper()
 	testsupport.RequireInNetns(t)
@@ -139,10 +140,11 @@ func stand(t *testing.T) {
 	chain out {
 		type nat hook output priority -100; policy accept;
 		meta mark & 0x%x == 0x%x return
+		meta mark & 0x%x == 0x%x return
 		ip daddr %s meta l4proto tcp redirect to :%d
 	}
 }
-`, netstate.BypassBit, netstate.BypassBit, site, relayPort)
+`, netstate.BypassBit, netstate.BypassBit, netstate.PassBit, netstate.PassBit, site, relayPort)
 	path := filepath.Join(t.TempDir(), "rules.nft")
 	if err := os.WriteFile(path, []byte(rules), 0o600); err != nil {
 		t.Fatal(err)
@@ -275,9 +277,10 @@ func TestRelayCarriesRedirectedConnectionsByName(t *testing.T) {
 }
 
 // A name outside the lists — another service on the same address — reaches
-// the site directly through the fallback, never the upstream. So does a
-// listed name the upstream refuses: nothing was sent yet, and the connection
-// takes the fallback rather than failing — never a way out past both.
+// the site the way the rest of the policy sends it (the pass bit), never the
+// upstream. A listed name the upstream refuses reaches it through the
+// fallback: nothing was sent yet, and the connection takes the fallback
+// rather than failing — never a way out past both.
 func TestRelayPassesTheRestAndFallsBackOnRefusal(t *testing.T) {
 	stand(t)
 	roots := siteServer(t)

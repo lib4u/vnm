@@ -128,7 +128,7 @@ table inet vnm {
 		ip6 daddr @l_ru_ip_6 counter name r0_ru_ip_6 ct mark set 0x0000ca6b return
 		ip daddr @l_ru_suffix_d4 counter name r0_ru_suffix_d4 ct mark set 0x0000ca6c return
 		ip6 daddr @l_ru_suffix_d6 counter name r0_ru_suffix_d6 ct mark set 0x0000ca6b return
-		ip daddr @l_ai_d4 counter name r1_ai_d4 ct mark set 0x0000ca6d goto proxy_fallback_1
+		meta mark & 0x00020000 == 0 ip daddr @l_ai_d4 counter name r1_ai_d4 ct mark set 0x0000ca6d goto proxy_fallback_1
 		ip6 daddr @l_ai_d6 counter name r1_ai_d6 ct mark set 0x0000ca6b return
 		meta nfproto @failover meta l4proto { tcp, udp } th dport 53 ct mark set 0x0000ca6a return
 		meta nfproto @failover counter name resolver_failover ct mark set 0x0000ca6c return

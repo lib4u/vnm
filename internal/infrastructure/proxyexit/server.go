@@ -9,10 +9,17 @@
 // name itself, where the address the client dialled would be IPv4. Then it
 // copies both ways; the client's TLS passes through untouched.
 //
-// Anything else is passed to the original destination through the exit's
-// fallback, as it went before the proxy exit: the lists resolve to addresses,
-// and a CDN — Google's — serves many other names on each of them. Without a
-// fallback (block) it is refused.
+// A name of another proxy exit's lists goes to that exit's upstream, as if
+// the kernel had sent it there: the lists of all of them resolve to the same
+// addresses, and the first exit's decision takes the connection.
+//
+// Anything else is passed to the original destination with netstate.PassBit:
+// the kernel classifies it with the proxy decisions skipped, so it leaves the
+// way the rest of the policy sends it, as before the proxy exit — the lists
+// resolve to addresses, and a CDN — Google's — serves many other names on each
+// of them. Only a name of the lists the upstream cannot take goes through the
+// exit's fallback (refused when that is block): a listed name never leaves
+// directly.
 //
 // The relays run inside the agent: an agent restart cuts the connections they
 // carry, and clients reconnect.
@@ -25,8 +32,10 @@ import (
 	"maps"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lib4u/vnm/internal/domain/policy"
@@ -51,6 +60,9 @@ type Server struct {
 
 	mu      sync.Mutex
 	running map[string]*listener
+	// relays are the running relays in the order of the routes, shared with
+	// each of them (relay.peers).
+	relays atomic.Pointer[[]*relay]
 	// stats outlive a relay's listener, so a port change does not reset
 	// what monitoring reads as monotonic counters.
 	stats map[string]*counters
@@ -125,6 +137,13 @@ func (s *Server) Update(routes []agent.ProxyRoute) error {
 			errs = append(errs, fmt.Errorf("proxy exit %q: %w", rt.Exit.Name, err))
 		}
 	}
+	relays := make([]*relay, 0, len(s.running))
+	for _, rt := range routes {
+		if l, ok := s.running[rt.Exit.Name]; ok && !slices.Contains(relays, l.relay) {
+			relays = append(relays, l.relay)
+		}
+	}
+	s.relays.Store(&relays)
 	return errors.Join(errs...)
 }
 
@@ -161,7 +180,7 @@ func (s *Server) ensure(rt agent.ProxyRoute) error {
 		stats = &counters{}
 		s.stats[e.Name] = stats
 	}
-	r := &relay{name: e.Name, stats: stats, dial: s.dial, origDst: s.origDst, slots: make(chan struct{}, MaxConnections)}
+	r := &relay{name: e.Name, stats: stats, dial: s.dial, origDst: s.origDst, slots: make(chan struct{}, MaxConnections), peers: &s.relays}
 	r.route.Store(next)
 	s.running[e.Name] = &listener{exit: e, ln: ln, relay: r}
 	go s.accept(ln, r)

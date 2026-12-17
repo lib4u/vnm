@@ -216,13 +216,16 @@ func renderDecide(w *writer, c netstate.Classify) {
 			// Observe counts the decision and changes nothing (ТЗ §8).
 			verdict = netstate.MarkDirect
 		}
-		next := "return"
+		next, pass := "return", ""
 		if p, ok := proxies[verdict]; ok {
 			// A dead proxy exit hands new connections to its fallback.
 			next = "goto " + proxyFallbackChain(p.Slot)
+			// What the relay passes on — a name outside the exit's lists —
+			// skips the proxy decisions and takes the rest of the policy.
+			pass = fmt.Sprintf("meta mark & %s == 0 ", mark(netstate.PassBit))
 		}
-		w.line(2, "%s daddr @%s %sct mark set %s %s",
-			addrKeyword(d.Family), SetName(d.Set), w.count(d.Counter), mark(verdict), next)
+		w.line(2, "%s%s daddr @%s %sct mark set %s %s",
+			pass, addrKeyword(d.Family), SetName(d.Set), w.count(d.Counter), mark(verdict), next)
 	}
 	if c.HasFailover() {
 		// While the resolver does not answer (the health fills the set), IPv4

@@ -60,7 +60,7 @@ func (c *counters) fail(reason string) {
 }
 
 // route is what a relay sends where: the names its upstream gets, and the
-// mark the rest is passed on with (zero: refused).
+// mark those go out with when the upstream cannot take them (zero: refused).
 type route struct {
 	upstream *Upstream
 	domains  domainSet
@@ -73,17 +73,45 @@ type relay struct {
 	route atomic.Pointer[route]
 	stats *counters
 	// dial connects with a socket mark: the upstream with the bypass bit —
-	// or a connection to it could be sent to the relay itself — a passed
-	// connection with its fallback's.
+	// or a connection to it could be sent to the relay itself — a connection
+	// the upstream could not take with its fallback's, any other with the
+	// pass bit.
 	dial func(ctx context.Context, addr string, mark uint32) (net.Conn, error)
 	// origDst returns where a redirected connection was bound for.
 	origDst func(net.Conn) (netip.AddrPort, error)
 	// slots bounds the connections relayed at once.
 	slots chan struct{}
+	// peers are the relays of every proxy exit, this one included, in the
+	// order of the routes: a name of another exit's lists goes to that exit.
+	peers *atomic.Pointer[[]*relay]
 }
 
-// serve relays one redirected connection and closes it: to the upstream when
-// it names a domain of the exit's lists, to the fallback otherwise.
+// owner is the relay whose lists cover name: this one when its own do — the
+// kernel sent the connection here — else the first peer's that does; nil
+// when none does. Google serves the names of every list on the same
+// addresses, so a connection lands on whichever exit's decision comes first,
+// and a name passed on would skip the other proxy decisions too.
+func (r *relay) owner(name string) (*relay, *route) {
+	if rt := r.route.Load(); rt.domains.covers(name) {
+		return r, rt
+	}
+	if r.peers == nil {
+		return nil, nil
+	}
+	if peers := r.peers.Load(); peers != nil {
+		for _, p := range *peers {
+			if rt := p.route.Load(); p != r && rt.domains.covers(name) {
+				return p, rt
+			}
+		}
+	}
+	return nil, nil
+}
+
+// serve relays one redirected connection and closes it: to the upstream of
+// the proxy exit whose lists cover its name — through that exit's fallback
+// when the upstream cannot take it — and the way the rest of the policy sends
+// it when no exit's lists do.
 func (r *relay) serve(ctx context.Context, client net.Conn) {
 	defer client.Close()
 	r.stats.connections.Add(1)
@@ -113,28 +141,39 @@ func (r *relay) serve(ctx context.Context, client net.Conn) {
 		_ = client.SetReadDeadline(time.Time{})
 	}
 
-	rt := r.route.Load()
-	if name == "" || !rt.domains.covers(name) {
-		r.pass(ctx, client, in, dst, rt.fallback)
+	var (
+		ex *relay
+		rt *route
+	)
+	if name != "" {
+		ex, rt = r.owner(name)
+	}
+	if ex == nil {
+		// Not for any upstream: the rest of the policy decides, the way the
+		// connection went before the proxy exits — never a fallback, which
+		// stands for an exit being unusable.
+		r.pass(ctx, client, in, dst, netstate.PassBit)
 		return
 	}
+	// From here on the connection is the owning exit's: its upstream, its
+	// fallback, its stats.
 	if rt.upstream == nil {
 		// Nothing was sent yet: the connection takes the fallback, as it will
 		// once the probe declares the exit dead.
-		r.stats.fail(FailUpstream)
-		r.pass(ctx, client, in, dst, rt.fallback)
+		ex.stats.fail(FailUpstream)
+		ex.pass(ctx, client, in, dst, rt.fallback)
 		return
 	}
 	target := net.JoinHostPort(name, strconv.Itoa(int(dst.Port())))
-	server, out, reason, err := r.connect(ctx, *rt.upstream, target)
+	server, out, reason, err := ex.connect(ctx, *rt.upstream, target)
 	if err != nil {
-		r.stats.fail(reason)
-		r.pass(ctx, client, in, dst, rt.fallback)
+		ex.stats.fail(reason)
+		ex.pass(ctx, client, in, dst, rt.fallback)
 		return
 	}
 	defer server.Close()
-	r.stats.relayed.Add(1)
-	splice(client, in, server, out, &r.stats.up, &r.stats.down)
+	ex.stats.relayed.Add(1)
+	splice(client, in, server, out, &ex.stats.up, &ex.stats.down)
 }
 
 // sniffedPorts are the destination ports whose first bytes name the
@@ -153,9 +192,9 @@ func redirected(c net.Conn, dst netip.AddrPort) bool {
 	return unmap(local) != unmap(dst)
 }
 
-// pass carries a connection that names no domain of the lists to its
-// original destination through the fallback, the way it went before the
-// proxy exit; with no fallback it is refused.
+// pass carries a connection to its original destination with a socket mark:
+// netstate.PassBit for a name outside the lists, the fallback's for one the
+// upstream could not take — refused when that fallback is block (zero).
 func (r *relay) pass(ctx context.Context, client net.Conn, in *bufio.Reader, dst netip.AddrPort, mark uint32) {
 	if mark == 0 {
 		r.stats.fail(FailRefused)

@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lib4u/vnm/internal/domain/netstate"
 	"github.com/lib4u/vnm/internal/domain/policy"
 	"github.com/lib4u/vnm/internal/usecase/agent"
 )
@@ -260,9 +261,10 @@ func TestServerRelaysAndFollowsThePolicy(t *testing.T) {
 
 // A name no domain of the lists covers — another Google service on the same
 // address — and a connection with no name go to the original destination
-// through the fallback, never to the upstream; with block as fallback they
-// are refused.
-func TestServerPassesTheRestToTheFallback(t *testing.T) {
+// with the pass bit, so the kernel sends them the way the rest of the policy
+// does — never to the upstream, and never through the fallback, which stands
+// for the exit being unusable: not even when the fallback is block.
+func TestServerPassesTheRestThroughThePolicy(t *testing.T) {
 	up := newFakeUpstream(t, "200 Connection established")
 	site := echoSite(t)
 	srv, dialled := testServer(site)
@@ -270,18 +272,20 @@ func TestServerPassesTheRestToTheFallback(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "upstream")
 	writeUpstream(t, file, up.ln.Addr().String())
 	port := freePort(t)
-	if err := srv.Update([]agent.ProxyRoute{proxyRoute("ai", port, file, fallbackMark, "gemini.example.test")}); err != nil {
-		t.Fatalf("Update: %v", err)
-	}
 
-	for _, payload := range []string{request("www.example.test"), request("example.test"), "hello\n"} {
-		got, err := roundTrip(t, port, payload)
-		if err != nil || !strings.HasPrefix(got, "site ") {
-			t.Fatalf("%q: answer %q, %v — want the original destination's", payload, got, err)
+	for _, fallback := range []uint32{fallbackMark, 0} {
+		if err := srv.Update([]agent.ProxyRoute{proxyRoute("ai", port, file, fallback, "gemini.example.test")}); err != nil {
+			t.Fatalf("Update: %v", err)
 		}
-	}
-	if m := dialled.mark(siteAddr.String()); m != fallbackMark {
-		t.Fatalf("passed with mark %#x, want the fallback's %#x", m, fallbackMark)
+		for _, payload := range []string{request("www.example.test"), request("example.test"), "hello\n"} {
+			got, err := roundTrip(t, port, payload)
+			if err != nil || !strings.HasPrefix(got, "site ") {
+				t.Fatalf("fallback %#x, %q: answer %q, %v — want the original destination's", fallback, payload, got, err)
+			}
+		}
+		if m := dialled.mark(siteAddr.String()); m != netstate.PassBit {
+			t.Fatalf("fallback %#x: passed with mark %#x, want the pass bit %#x", fallback, m, netstate.PassBit)
+		}
 	}
 	if m := dialled.mark(up.ln.Addr().String()); m != 0 {
 		t.Fatalf("the upstream was dialled (mark %#x) for names outside the lists", m)
@@ -291,18 +295,82 @@ func TestServerPassesTheRestToTheFallback(t *testing.T) {
 		t.Fatalf("upstream asked %q for a name outside the lists", got)
 	default:
 	}
-	if st := srv.Stats()["ai"]; st.Passed != 3 || st.Relayed != 0 || st.BytesUp != 0 {
-		t.Fatalf("stats = %+v, want three passed and nothing billed", st)
+	if st := srv.Stats()["ai"]; st.Passed != 6 || st.Relayed != 0 || st.BytesUp != 0 || st.Failures[FailRefused] != 0 {
+		t.Fatalf("stats = %+v, want six passed, nothing refused or billed", st)
 	}
+}
 
-	// Block as fallback: refused.
-	if err := srv.Update([]agent.ProxyRoute{proxyRoute("ai", port, file, 0, "gemini.example.test")}); err != nil {
+// Two proxy exits whose lists resolve to the same addresses: whichever relay
+// the kernel sent a connection to, its name goes to the upstream of the exit
+// whose lists cover it, is counted there, and falls back the way that exit
+// does; a name of neither still takes the rest of the policy.
+func TestServerHandsANameToTheExitWhoseListsCoverIt(t *testing.T) {
+	main := newFakeUpstream(t, "200 Connection established")
+	heavy := newFakeUpstream(t, "200 Connection established")
+	site := echoSite(t)
+	srv, dialled := testServer(site)
+	t.Cleanup(func() { srv.Close() })
+	dir := t.TempDir()
+	mainFile, heavyFile := filepath.Join(dir, "main"), filepath.Join(dir, "heavy")
+	writeUpstream(t, mainFile, main.ln.Addr().String())
+	writeUpstream(t, heavyFile, heavy.ln.Addr().String())
+	mainPort, heavyPort := freePort(t), freePort(t)
+	const heavyFallback = 0x1ca6d
+	routes := []agent.ProxyRoute{
+		proxyRoute("ai", mainPort, mainFile, fallbackMark, "gemini.example.test"),
+		proxyRoute("heavy", heavyPort, heavyFile, heavyFallback, "drive.example.test"),
+	}
+	if err := srv.Update(routes); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	if got, _ := roundTrip(t, port, request("www.example.test")); got != "" {
-		t.Fatalf("with block as fallback the rest got %q", got)
+
+	for _, port := range []uint16{mainPort, heavyPort} {
+		for name, up := range map[string]*fakeUpstream{"gemini.example.test": main, "x.drive.example.test": heavy} {
+			if got, err := roundTrip(t, port, request(name)); err != nil || got != "GET / HTTP/1.1\r\n" {
+				t.Fatalf("port %d, %s: answer %q, %v — want the upstream's echo", port, name, got, err)
+			}
+			if got := <-up.targets; got != "CONNECT "+name+":80" {
+				t.Fatalf("port %d, %s: upstream asked %q", port, name, got)
+			}
+		}
+		if got, err := roundTrip(t, port, request("www.example.test")); err != nil || !strings.HasPrefix(got, "site ") {
+			t.Fatalf("port %d: a name of neither list answered %q, %v — want the original destination's", port, got, err)
+		}
 	}
-	waitStats(t, srv, func(st agent.ProxyStats) bool { return st.Failures[FailRefused] == 1 })
+	select {
+	case got := <-main.targets:
+		t.Fatalf("main upstream asked again: %q", got)
+	case got := <-heavy.targets:
+		t.Fatalf("heavy upstream asked again: %q", got)
+	default:
+	}
+	if m := dialled.mark(siteAddr.String()); m != netstate.PassBit {
+		t.Fatalf("a name of neither list passed with mark %#x, want the pass bit", m)
+	}
+	st := srv.Stats()
+	if st["ai"].Relayed != 2 || st["heavy"].Relayed != 2 || st["heavy"].BytesUp == 0 || st["ai"].Passed != 1 || st["heavy"].Passed != 1 {
+		t.Fatalf("stats = %+v, want each exit counting its own names wherever they landed", st)
+	}
+
+	// The heavy upstream gone: its names take its fallback, from either relay;
+	// the main exit's still go to theirs.
+	writeUpstream(t, heavyFile, "127.0.0.1:1")
+	if err := srv.Update(routes); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if got, err := roundTrip(t, mainPort, request("drive.example.test")); err != nil || !strings.HasPrefix(got, "site ") {
+		t.Fatalf("heavy upstream down: %q, %v — want the fallback's answer", got, err)
+	}
+	if m := dialled.mark(siteAddr.String()); m != heavyFallback {
+		t.Fatalf("fell back with mark %#x, want the heavy exit's %#x", m, heavyFallback)
+	}
+	if got, err := roundTrip(t, heavyPort, request("gemini.example.test")); err != nil || got != "GET / HTTP/1.1\r\n" {
+		t.Fatalf("main exit's name with the heavy upstream down: %q, %v", got, err)
+	}
+	<-main.targets
+	if f := srv.Stats()["heavy"].Failures[FailDial]; f != 1 {
+		t.Fatalf("heavy dial failures = %d, want 1", f)
+	}
 }
 
 // A relay that never had an upstream, and an upstream refusing CONNECT, are
