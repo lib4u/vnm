@@ -45,6 +45,10 @@ type clock struct{ t time.Time }
 func (c *clock) now() time.Time { return c.t }
 
 func setup(mode policy.Mode) (*p2pwatch.Watcher, *fakeSets, *clock) {
+	return setupExempt(mode, nil)
+}
+
+func setupExempt(mode policy.Mode, exempt []netip.Prefix) (*p2pwatch.Watcher, *fakeSets, *clock) {
 	sets := &fakeSets{}
 	c := &clock{t: time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)}
 	w := p2pwatch.New(p2pwatch.Deps{
@@ -56,7 +60,7 @@ func setup(mode policy.Mode) (*p2pwatch.Watcher, *fakeSets, *clock) {
 		Mode: mode, Signatures: policy.Signatures,
 		NDPI: policy.NDPI{PeerTTL: 10 * time.Minute},
 		Ban:  policy.Ban{Threshold: 5, Window: 5 * time.Minute, TTL: 30 * time.Minute},
-	}, true)
+	}, exempt, true)
 	return w, sets, c
 }
 
@@ -129,6 +133,26 @@ func TestBansTunnelClientOnSwarm(t *testing.T) {
 	}
 }
 
+// An exempt peer — a service whose calls nDPI mistakes for BitTorrent — is
+// neither refused nor counted towards a ban; the others still are.
+func TestExemptPeerIsLeftAlone(t *testing.T) {
+	w, sets, _ := setupExempt(policy.ModeEnforce, []netip.Prefix{
+		netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("2001:db8::/32"),
+	})
+	ctx := context.Background()
+	for i := 1; i <= 10; i++ {
+		w.Handle(ctx, bt("10.8.0.2", netip.AddrFrom4([4]byte{203, 0, 113, byte(i)}).String()))
+	}
+	w.Handle(ctx, bt("192.0.2.100", "2001:db8::7"))
+	if len(sets.peers) != 0 || len(sets.bans) != 0 || w.Stats().Detections != 0 {
+		t.Fatalf("exempt peers acted on: peers %v, bans %v, stats %+v", sets.peers, sets.bans, w.Stats())
+	}
+	w.Handle(ctx, bt("10.8.0.2", "198.51.100.7"))
+	if len(sets.peers) != 1 || sets.peers[0] != netip.MustParseAddr("198.51.100.7") {
+		t.Fatalf("peers = %v", sets.peers)
+	}
+}
+
 // Peers spread over more than the window never make a swarm.
 func TestSwarmWindowSlides(t *testing.T) {
 	w, sets, c := setup(policy.ModeEnforce)
@@ -160,7 +184,7 @@ func TestObserveTouchesNothing(t *testing.T) {
 // Until the kernel holds the p2p part, there is nothing to add elements to.
 func TestNothingBeforeApplied(t *testing.T) {
 	w, sets, _ := setup(policy.ModeEnforce)
-	w.Update(context.Background(), policy.P2P{Mode: policy.ModeEnforce, Signatures: policy.Signatures}, false)
+	w.Update(context.Background(), policy.P2P{Mode: policy.ModeEnforce, Signatures: policy.Signatures}, nil, false)
 	w.Handle(context.Background(), bt("192.0.2.100", "198.51.100.7"))
 	if len(sets.peers) != 0 {
 		t.Fatal("acted before the kernel held the part")

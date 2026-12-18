@@ -2,13 +2,14 @@ package agent
 
 import (
 	"context"
-	"github.com/lib4u/vnm/internal/usecase/p2pwatch"
+	"net/netip"
 	"time"
 
 	"github.com/lib4u/vnm/internal/domain/netstate"
 	"github.com/lib4u/vnm/internal/domain/policy"
 	"github.com/lib4u/vnm/internal/usecase/exits"
 	"github.com/lib4u/vnm/internal/usecase/lists"
+	"github.com/lib4u/vnm/internal/usecase/p2pwatch"
 )
 
 // ConfigSource loads the node's policy. Version identifies the content, so the
@@ -133,8 +134,9 @@ type P2PSnapshot struct {
 
 // P2PWatch acts on nDPI's verdicts beside the loop (p2p ТЗ §3.3–3.4).
 type P2PWatch interface {
-	// Update gives it the policy's p2p part and whether the kernel holds it.
-	Update(ctx context.Context, p policy.P2P, applied bool)
+	// Update gives it the policy's p2p part, the addresses the part leaves
+	// alone and whether the kernel holds it.
+	Update(ctx context.Context, p policy.P2P, exempt []netip.Prefix, applied bool)
 	Stats() p2pwatch.Stats
 }
 

@@ -106,6 +106,19 @@ var p2pAllowed = []expectation{
 	{"P-4", viaUplink, "P-6: the p2p part in observe or off refuses nothing"},
 }
 
+// p2pExemptRouted: the p2p part's own exempt is never refused, and the
+// policy still routes it — the RU site goes through the exit.
+var p2pExemptRouted = []expectation{
+	{"P-X1", viaExit, "a tunnel client's DHT to a p2p-exempt RU site is not refused and takes the exit"},
+	{"P-X2", viaExit, "the node's uTP SYN to a p2p-exempt RU site is not refused and takes the exit"},
+}
+
+// p2pExemptDirect: the same with the egress not rerouting.
+var p2pExemptDirect = []expectation{
+	{"P-X1", viaUplink, "a tunnel client's DHT to a p2p-exempt address is not refused"},
+	{"P-X2", viaUplink, "the node's uTP SYN to a p2p-exempt address is not refused"},
+}
+
 type expectation struct {
 	id   string
 	want string
@@ -224,6 +237,7 @@ func TestFlowModelEnforce(t *testing.T) {
 	check(t, results, guarded)
 	check(t, results, p2pRefused)
 	check(t, results, p2pPassed)
+	check(t, results, p2pExemptRouted)
 	requireCounted(t, results, "CNT-decide", "CNT-listen", "CNT-guard", "CNT-p2p", "CNT-encdns")
 
 	// I-2 without an agent: a local socket picked its route before the mark
@@ -242,6 +256,7 @@ func TestFlowModelObserve(t *testing.T) {
 	check(t, results, observed)
 	check(t, results, p2pAllowed)
 	check(t, results, p2pPassed)
+	check(t, results, p2pExemptDirect)
 	requireCounted(t, results, "CNT-decide", "CNT-listen", "CNT-guard", "CNT-p2p", "CNT-encdns")
 }
 
@@ -260,6 +275,7 @@ func TestFlowModelP2POnly(t *testing.T) {
 	check(t, results, egressOff)
 	check(t, results, p2pRefused)
 	check(t, results, p2pPassed)
+	check(t, results, p2pExemptDirect)
 	requireCounted(t, results, "CNT-p2p")
 }
 
@@ -307,7 +323,9 @@ func runStand(t *testing.T, egress, guard, p2p policy.Mode) map[string]string {
 	cfg.DNS.DoHResolvers = []netip.Addr{netip.MustParseAddr("1.1.1.1")}
 	cfg.Mode = egress
 	cfg.Guard.Mode = guard
-	cfg.P2P = policy.P2P{Mode: p2p, Signatures: policy.Signatures}
+	// The RU site (stand.sh) is exempt from the p2p part only: P-X*.
+	cfg.P2P = policy.P2P{Mode: p2p, Signatures: policy.Signatures,
+		Exempt: []netip.Prefix{netip.MustParsePrefix("198.51.100.10/32")}}
 	cfg.Uplinks = []string{"up0"}
 	in.Policy = cfg
 	in.Listen = netstate.Ports{TCP: []uint16{22}, UDP: []uint16{443, 8851}}

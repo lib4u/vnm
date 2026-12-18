@@ -54,7 +54,8 @@ func guardOnly(cfg *policy.Config) {
 func p2pOnly(cfg *policy.Config) {
 	cfg.Mode = policy.ModeOff
 	cfg.Guard.Mode = policy.ModeOff
-	cfg.P2P = policy.P2P{Mode: policy.ModeEnforce, Signatures: policy.Signatures}
+	cfg.P2P = policy.P2P{Mode: policy.ModeEnforce, Signatures: policy.Signatures,
+		Exempt: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("2001:db8:5::/48")}}
 }
 
 // The golden files are the reviewable form of the ruleset: any change to what

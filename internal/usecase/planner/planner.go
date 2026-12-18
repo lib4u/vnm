@@ -219,6 +219,7 @@ const guardCounterPrefix = "g_"
 func planP2P(state *netstate.State, p policy.P2P) {
 	state.P2P.Observe = p.Mode == policy.ModeObserve
 	state.P2P.BanNonWeb = p.Ban.NonWeb
+	state.P2P.Exempt = netstate.NormalizePrefixes(p.Exempt)
 	for _, sig := range p.Signatures {
 		state.P2P.Signatures = append(state.P2P.Signatures, netstate.P2PSignature{
 			Name:    sig.String(),

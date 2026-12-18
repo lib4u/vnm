@@ -40,7 +40,9 @@
 - **P-3.** Клиент туннеля, набравший ≥ `ban.threshold` торрент-сигналов за `ban.window`,
   отрезается от аплинка на `ban.ttl`.
 - **P-4.** Никогда не трогаются: TCP 80/443, UDP 443 (QUIC), порт 53, `exempt`, соединения к
-  самой ноде, ответы на входящие. Пиринг из `p2p.allow` (легальные апдейтеры игр) не режется.
+  самой ноде, ответы на входящие. Адреса из `p2p.exempt` — сервисы, чьи звонки, игры или
+  апдейтеры сигнатуры и nDPI принимают за торрент, — не режутся и не считаются в бан клиента;
+  в отличие от `exempt`, политика маршрутизирует их как обычно.
 - **P-5.** nDPId пассивен: обычный трафик никогда не ждёт DPI. nDPId не установлен, упал или
   отстаёт → работают сигнатуры, egress и guard не затронуты, `doctor` FAIL.
 - **P-6.** Режим `observe` считает «было бы отрезано» и ничего не режет. `p2p` независим от
@@ -66,7 +68,7 @@ p2p:
     window: 5m
     ttl: 30m
     scope: all                # all | non_web (оставить 80/443/53)
-  allow: [p2p_allow]          # списки адресов легального пиринга
+  exempt: [198.51.100.0/24]   # не режутся и не считаются в бан; политика их маршрутизирует
 
 lists:
   - name: torrent_trackers    # домены и адреса трекеров, bootstrap-узлы DHT
@@ -75,8 +77,6 @@ lists:
     checksum: none
     refresh: 24h
     bounds: { min: 20, max: 20000, max_change: 0.5 }
-  - name: p2p_allow
-    ip: ["file:/etc/vnm/p2p-allow.list"]
 
 policy:
   - lists: [torrent_trackers]
@@ -170,6 +170,7 @@ chain p2p_tunnel {                    # клиенты туннелей
 chain p2p_in {                        # пиры из интернета
 	ct direction reply return
 	ip saddr @exempt4 return
+	ip saddr @p2p_exempt4 return
 	udp dport { 53, 443 } return
 	tcp dport { 53, 80, 443 } return
 	ip saddr @p2p_peers4 counter name p_peer drop
@@ -178,7 +179,7 @@ chain p2p_in {                        # пиры из интернета
 chain p2p {
 	ct state != new return
 	ip daddr @exempt4 return
-	ip daddr @l_p2p_allow_4 return
+	ip daddr @p2p_exempt4 return
 	ip daddr @p2p_peers4 counter name p_peer drop
 	udp dport { 53, 443 } return
 	tcp dport { 53, 80, 443 } return
@@ -273,8 +274,8 @@ chain p2p {
   портов, которые нода не слушает.
 - Собственный адрес выхода (WARP) попадает в «клиенты» и считается в бан: исключать адреса
   самой ноды, в том числе на интерфейсах выходов, при каждом обновлении, а не на старте.
-- Легальный пиринг: апдейтеры игр и лаунчеры раздают обновления по BitTorrent — откуда брать
-  `p2p_allow` (ASN/домены CDN издателей) и нужен ли он с первого дня.
+- Легальный пиринг: апдейтеры игр и лаунчеры раздают обновления по BitTorrent — их сети
+  вписываются в `p2p.exempt` (подсети AS издателей).
 - `guessed` от nDPI: оставить только счётчиком или учитывать в «рое» с меньшим весом.
 - IPv6 у сигнатур: те же правила для `ip6`, проверить захваты uTP по IPv6.
 - Захват на нижних интерфейсах туннелей против разбора conntrack на аплинке — что дешевле

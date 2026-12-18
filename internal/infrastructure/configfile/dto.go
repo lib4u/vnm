@@ -22,6 +22,7 @@ type p2pDTO struct {
 	Signatures []string `yaml:"signatures"`
 	NDPI       *ndpiDTO `yaml:"ndpi"`
 	Ban        banDTO   `yaml:"ban"`
+	Exempt     []string `yaml:"exempt"`
 }
 
 type ndpiDTO struct {

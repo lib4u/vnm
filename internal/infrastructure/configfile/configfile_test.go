@@ -2,6 +2,7 @@ package configfile_test
 
 import (
 	"errors"
+	"net/netip"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -171,6 +172,9 @@ func TestParseP2P(t *testing.T) {
 		{"ndpi off", minimal + "p2p:\n  mode: observe\n  ndpi: { enabled: false }\n",
 			policy.P2P{Mode: policy.ModeObserve, Signatures: policy.Signatures,
 				NDPI: policy.NDPI{Socket: policy.DefaultNDPISocket, PeerTTL: policy.DefaultPeerTTL}, Ban: ban}},
+		{"exempt", minimal + "p2p:\n  mode: enforce\n  exempt: [203.0.113.0/24, \"2001:db8::/32\"]\n",
+			policy.P2P{Mode: policy.ModeEnforce, Signatures: policy.Signatures, Ban: ban,
+				Exempt: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("2001:db8::/32")}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -193,6 +197,7 @@ func TestParseP2PRejects(t *testing.T) {
 		"bad ban scope":     "p2p:\n  mode: observe\n  ban: { scope: some }\n",
 		"ban threshold one": "p2p:\n  mode: observe\n  ban: { threshold: 1 }\n",
 		"relative socket":   "p2p:\n  mode: observe\n  ndpi: { socket: ndpid.sock }\n",
+		"bad exempt":        "p2p:\n  mode: observe\n  exempt: [203.0.113.0/33]\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := configfile.Parse([]byte(minimal + tail)); !errors.Is(err, policy.ErrInvalid) {

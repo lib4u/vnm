@@ -52,7 +52,7 @@ func TestP2PWithNDPId(t *testing.T) {
 		GID:   os.Getgid(),
 		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)), Now: time.Now,
 	})
-	w.Update(ctx, in.Policy.P2P, true)
+	w.Update(ctx, in.Policy.P2P, in.Policy.P2PExempt(), true)
 
 	// In the test's user namespace we are root; nDPId must not drop to nobody.
 	cmd := exec.CommandContext(ctx, bin, "-i", pcap, "-c", socket, "-u", "root", "-g", "root", "-a", "test",

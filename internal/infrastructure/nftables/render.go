@@ -73,7 +73,7 @@ func render(s netstate.State, f Features) string {
 	w.line(0, "table %s %s {", TableFamily, TableName)
 	renderSets(w, c)
 	if s.P2P.Active() {
-		renderP2PSets(w)
+		renderP2PSets(w, s.P2P)
 	}
 	renderCounters(w, s)
 	if c.Classifies() {

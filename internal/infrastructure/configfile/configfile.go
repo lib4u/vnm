@@ -133,6 +133,7 @@ func (c *converter) p2p(d p2pDTO) policy.P2P {
 		}
 		out.NDPI.PeerTTL = c.duration("p2p ndpi peer_ttl", d.NDPI.PeerTTL, policy.DefaultPeerTTL)
 	}
+	out.Exempt = c.prefixes("p2p exempt", d.Exempt)
 	out.Ban = policy.Ban{
 		Threshold: d.Ban.Threshold,
 		Window:    c.duration("p2p ban window", d.Ban.Window, policy.DefaultBanWindow),

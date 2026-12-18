@@ -1,6 +1,8 @@
 package policy
 
 import (
+	"net/netip"
+	"slices"
 	"strings"
 	"time"
 )
@@ -18,6 +20,11 @@ type P2P struct {
 	NDPI NDPI
 	// Ban is what happens to a tunnel client that keeps torrenting (§3.4).
 	Ban Ban
+	// Exempt are the addresses the part never refuses, nor counts towards a
+	// ban: services whose calls or games the signatures or nDPI mistake for
+	// BitTorrent. Unlike the top-level exempt, the policy still routes them
+	// like any other destination.
+	Exempt []netip.Prefix
 }
 
 // NDPI configures the use of nDPId's verdicts.
@@ -103,7 +110,18 @@ func (p P2P) Active() bool {
 	return (p.Mode == ModeObserve || p.Mode == ModeEnforce) && len(p.Signatures) > 0
 }
 
+// P2PExempt returns every address the p2p part leaves alone: its own exempt
+// and the top-level one, which nothing touches.
+func (c Config) P2PExempt() []netip.Prefix {
+	return slices.Concat(c.Exempt, c.P2P.Exempt)
+}
+
 func (c Config) validateP2P(p *problems) {
+	for _, r := range c.P2P.Exempt {
+		if !r.IsValid() {
+			p.add("p2p exempt range %v is not valid", r)
+		}
+	}
 	if len(c.P2P.Signatures) > 0 && c.P2P.Mode == ModeUnknown {
 		p.add("p2p: mode is not set")
 	}

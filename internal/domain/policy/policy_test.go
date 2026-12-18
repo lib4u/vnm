@@ -67,6 +67,9 @@ func TestValidateRejects(t *testing.T) {
 		{"health url without host", func(c *policy.Config) { c.Exits[0].Health.URL, _ = url.Parse("https:warp") }, "must be https with a host"},
 		{"plain http health url", func(c *policy.Config) { c.Exits[0].Health.URL, _ = url.Parse("http://www.cloudflare.com/") }, "must be https with a host"},
 		{"guard without mode", func(c *policy.Config) { c.Guard.Mode = policy.ModeUnknown }, "guard: mode is not set"},
+		{"invalid p2p exempt", func(c *policy.Config) {
+			c.P2P = policy.P2P{Mode: policy.ModeObserve, Signatures: policy.Signatures, Exempt: []netip.Prefix{{}}}
+		}, "p2p exempt range"},
 		{"p2p without mode", func(c *policy.Config) {
 			c.P2P = policy.P2P{Signatures: policy.Signatures}
 		}, "p2p: mode is not set"},
@@ -276,5 +279,17 @@ func TestNormalizeDomain(t *testing.T) {
 		if got := policy.NormalizeDomain(in); got != want {
 			t.Errorf("NormalizeDomain(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// The p2p part leaves alone both its own exempt and the top-level one.
+func TestP2PExempt(t *testing.T) {
+	top, own := netip.MustParsePrefix("192.0.2.10/32"), netip.MustParsePrefix("203.0.113.0/24")
+	c := policy.Config{Exempt: []netip.Prefix{top}, P2P: policy.P2P{Exempt: []netip.Prefix{own}}}
+	if got := c.P2PExempt(); len(got) != 2 || got[0] != top || got[1] != own {
+		t.Fatalf("P2PExempt = %v", got)
+	}
+	if len(c.Exempt) != 1 {
+		t.Fatalf("top-level exempt changed: %v", c.Exempt)
 	}
 }

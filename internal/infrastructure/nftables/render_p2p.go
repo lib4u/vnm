@@ -20,6 +20,10 @@ const (
 	setP2PBan4   = "p2p_ban4"
 	setP2PBan6   = "p2p_ban6"
 
+	// The part's own exempt (policy.P2P.Exempt), rewritten from the state.
+	setP2PExempt4 = "p2p_exempt4"
+	setP2PExempt6 = "p2p_exempt6"
+
 	counterP2PPeer = "p_peer"
 	counterP2PBan  = "p_ban"
 )
@@ -32,10 +36,13 @@ var p2pSetShapes = map[string]setShape{
 	setP2PBan6:   {typ: "ipv6_addr", timeout: true},
 }
 
-func renderP2PSets(w *writer) {
+func renderP2PSets(w *writer, p netstate.P2P) {
 	for _, name := range []string{setP2PPeers4, setP2PPeers6, setP2PBan4, setP2PBan6} {
 		w.set(name, p2pSetShapes[name].typ, "timeout", nil)
 	}
+	exempt4, exempt6 := netstate.SplitByFamily(p.Exempt)
+	w.set(setP2PExempt4, "ipv4_addr", "interval", prefixes(exempt4))
+	w.set(setP2PExempt6, "ipv6_addr", "interval", prefixes(exempt6))
 }
 
 // p2pSignatures are the strict matches of each signature (p2p ТЗ §3.1),
@@ -70,7 +77,8 @@ var p2pSignatures = map[string][]string{
 // node's own processes — a proxy's outbound connections — and tunnel clients,
 // whatever came in through an uplink or an exit left aside. Only the
 // original direction is looked at, so a reply to a client is never refused;
-// exempt destinations, DNS and the web ports pass untouched (P-4).
+// exempt destinations — the top-level ones and the part's own — DNS and the
+// web ports pass untouched (P-4).
 func renderP2P(w *writer, p netstate.P2P) {
 	w.line(1, "chain p2p_local {")
 	w.line(2, "type filter hook output priority %d; policy accept;", p2pPriority)
@@ -106,6 +114,8 @@ func renderP2P(w *writer, p netstate.P2P) {
 	w.line(2, "ct direction reply return")
 	w.line(2, "ip saddr @%s return", setExempt4)
 	w.line(2, "ip6 saddr @%s return", setExempt6)
+	w.line(2, "ip saddr @%s return", setP2PExempt4)
+	w.line(2, "ip6 saddr @%s return", setP2PExempt6)
 	w.line(2, "udp dport { 53, 443 } return")
 	w.line(2, "tcp dport { 53, 80, 443 } return")
 	for _, s := range p.Signatures {
@@ -130,6 +140,8 @@ func renderP2P(w *writer, p netstate.P2P) {
 	w.line(2, "ct direction reply return")
 	w.line(2, "ip daddr @%s return", setExempt4)
 	w.line(2, "ip6 daddr @%s return", setExempt6)
+	w.line(2, "ip daddr @%s return", setP2PExempt4)
+	w.line(2, "ip6 daddr @%s return", setP2PExempt6)
 	w.line(2, "udp dport { 53, 443 } return")
 	w.line(2, "tcp dport { 53, 80, 443 } return")
 	// A peer of a flow nDPI found BitTorrent (§3.3): every packet to it,

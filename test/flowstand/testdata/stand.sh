@@ -302,6 +302,10 @@ report P-N2 $probe udp $FOREIGN 6881 --payload $STUN
 report P-N3 $probe udp $FOREIGN 6881
 report P-N4 $probe udp $FOREIGN 443 --payload $UTP_SYN
 report P-N5 $probe tcp $FOREIGN 6881
+# The RU site is in the p2p part's own exempt: what looks like BitTorrent to
+# it is not refused, and the policy still routes it.
+report P-X1 nsx client $probe udp $RU_SITE 80 --payload $DHT_PING
+report P-X2 $probe udp $RU_SITE 80 --payload $UTP_SYN
 
 counter() { nft list counter inet vnm "$1" 2>/dev/null | awk '/packets/ {print $2}'; }
 echo "CNT-p2p $(counter p_utp_syn)"

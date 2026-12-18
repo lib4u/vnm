@@ -35,7 +35,7 @@ func (a *Agent) publish(ctx context.Context, configValid bool, statuses []exits.
 		snap.P2P.Refused = p2pRefused(a.applied.P2P, a.counters)
 	}
 	if a.d.P2P != nil {
-		a.d.P2P.Update(ctx, a.cfg.P2P, configValid && a.applied != nil && a.applied.P2P.Active())
+		a.d.P2P.Update(ctx, a.cfg.P2P, a.cfg.P2PExempt(), configValid && a.applied != nil && a.applied.P2P.Active())
 		st := a.d.P2P.Stats()
 		snap.P2P.NDPI = a.cfg.P2P.Active() && a.cfg.P2P.NDPI.Enabled
 		snap.P2P.Connected, snap.P2P.Detections, snap.P2P.Peers, snap.P2P.Bans = st.Connected, st.Detections, st.Peers, st.Bans

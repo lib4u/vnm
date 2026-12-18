@@ -16,6 +16,7 @@ import (
 	"context"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -65,6 +66,7 @@ type Watcher struct {
 
 	mu      sync.Mutex
 	pol     policy.P2P
+	exempt  []netip.Prefix
 	applied bool
 	serving string
 	stop    context.CancelFunc
@@ -84,13 +86,14 @@ func New(d Deps) *Watcher {
 	}
 }
 
-// Update gives the watcher the policy's p2p part and whether the kernel holds
-// it: verdicts are acted on only then. The listener follows the policy: it
+// Update gives the watcher the policy's p2p part, the addresses it leaves
+// alone (policy.Config.P2PExempt) and whether the kernel holds the part:
+// verdicts are acted on only then. The listener follows the policy: it
 // starts, moves to another socket or stops.
-func (w *Watcher) Update(ctx context.Context, p policy.P2P, applied bool) {
+func (w *Watcher) Update(ctx context.Context, p policy.P2P, exempt []netip.Prefix, applied bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.pol, w.applied = p, applied
+	w.pol, w.exempt, w.applied = p, exempt, applied
 	want := ""
 	if p.Active() && p.NDPI.Enabled {
 		want = p.NDPI.Socket
@@ -135,7 +138,9 @@ func (w *Watcher) Handle(ctx context.Context, e ndpid.Event) {
 		return
 	}
 	peer, client := w.sides(e)
-	if !peer.IsValid() {
+	if !peer.IsValid() || slices.ContainsFunc(w.exempt, func(r netip.Prefix) bool { return r.Contains(peer) }) {
+		// An exempt peer is neither refused nor counted towards the client's
+		// ban: its calls are what nDPI mistakes for BitTorrent.
 		return
 	}
 	w.stats.Detections++

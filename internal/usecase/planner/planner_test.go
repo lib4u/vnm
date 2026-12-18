@@ -207,12 +207,13 @@ func TestPlanP2P(t *testing.T) {
 	in := input()
 	in.Policy.Mode = policy.ModeOff
 	in.Policy.Guard.Mode = policy.ModeOff
-	in.Policy.P2P = policy.P2P{Mode: policy.ModeEnforce, Signatures: []policy.Signature{policy.SignatureUTPSyn, policy.SignatureDHT}}
+	in.Policy.P2P = policy.P2P{Mode: policy.ModeEnforce, Signatures: []policy.Signature{policy.SignatureUTPSyn, policy.SignatureDHT},
+		Exempt: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("203.0.113.128/25"), netip.MustParsePrefix("198.51.100.0/24")}}
 	s := plan(t, in)
 	want := netstate.P2P{Signatures: []netstate.P2PSignature{
 		{Name: "utp_syn", Counter: "p_utp_syn"},
 		{Name: "dht", Counter: "p_dht"},
-	}}
+	}, Exempt: netstate.NormalizePrefixes(in.Policy.P2P.Exempt)}
 	switch {
 	case s.Empty():
 		t.Fatal("egress and guard off removed the p2p part")
