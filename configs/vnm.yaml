@@ -152,9 +152,14 @@ p2p:
   # Addresses the part never refuses nor counts towards a ban — services whose
   # calls or games the signatures or nDPI mistake for BitTorrent. Unlike the
   # top-level exempt, the policy still routes them (a list can send one of
-  # their domains through an exit).
+  # their domains through an exit). A long list goes into a file, one address
+  # or range per line: "file:/etc/vnm/p2p-exempt.txt".
   # exempt: [198.51.100.0/24]
 
+# Both exempt sections take "file:/absolute/path" entries beside ranges: the
+# file holds one address or range per line, "#" comments allowed. A missing,
+# malformed or empty file makes the config invalid; editing it is applied like
+# an edit of this file.
 exempt:
   # REPLACE with the addresses that manage the node (panel, monitoring). 203.0.113.10 is a
   # documentation address: leaving it here exempts nobody useful.

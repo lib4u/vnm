@@ -3,6 +3,7 @@ package configfile_test
 import (
 	"errors"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -312,5 +313,88 @@ func TestParseEncryptedDNSRefusal(t *testing.T) {
 	bad := strings.Replace(data, `"1.1.1.1", "2606`, `"one.one.one.one", "2606`, 1)
 	if _, err := configfile.Parse([]byte(bad)); err == nil || !strings.Contains(err.Error(), "dns doh resolver") {
 		t.Fatalf("a name as doh resolver: %v", err)
+	}
+}
+
+// writeFile puts data into a new file of dir and returns its path.
+func writeFile(t *testing.T, dir, name, data string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// Both exempt sections take ranges from files, beside ranges written inline:
+// a long list stays out of the YAML.
+func TestParseExemptFiles(t *testing.T) {
+	dir := t.TempDir()
+	top := writeFile(t, dir, "exempt.txt", "# management\n198.51.100.7\n\n10.0.0.0/8 # inline comment\n")
+	p2p := writeFile(t, dir, "p2p-exempt.txt", "203.0.113.0/24\n2001:db8::/32\n")
+	data := minimal + "exempt: [\"file:" + top + "\", 192.0.2.0/24]\n" +
+		"p2p:\n  mode: enforce\n  exempt: [\"file:" + p2p + "\"]\n"
+	cfg, err := configfile.Parse([]byte(data))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	wantTop := []netip.Prefix{netip.MustParsePrefix("198.51.100.7/32"), netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("192.0.2.0/24")}
+	if !reflect.DeepEqual(cfg.Exempt, wantTop) {
+		t.Fatalf("exempt = %v, want %v", cfg.Exempt, wantTop)
+	}
+	wantP2P := []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("2001:db8::/32")}
+	if !reflect.DeepEqual(cfg.P2P.Exempt, wantP2P) {
+		t.Fatalf("p2p exempt = %v, want %v", cfg.P2P.Exempt, wantP2P)
+	}
+}
+
+// A range file that is not there, not absolute, malformed or empty makes the
+// config invalid: an exempt set must never silently lose its ranges.
+func TestParseExemptFileRejects(t *testing.T) {
+	dir := t.TempDir()
+	bad := writeFile(t, dir, "bad.txt", "203.0.113.0/24\nnot-a-range\n")
+	empty := writeFile(t, dir, "empty.txt", "# nothing yet\n\n")
+	for name, entry := range map[string]string{
+		"relative":   "file:exempt.txt",
+		"missing":    "file:" + filepath.Join(dir, "absent.txt"),
+		"bad line":   "file:" + bad,
+		"no range":   "file:" + empty,
+		"empty path": "file:",
+	} {
+		for section, tail := range map[string]string{
+			"exempt":     "exempt: [\"" + entry + "\"]\n",
+			"p2p exempt": "p2p:\n  mode: observe\n  exempt: [\"" + entry + "\"]\n",
+		} {
+			t.Run(name+"/"+section, func(t *testing.T) {
+				if _, err := configfile.Parse([]byte(minimal + tail)); !errors.Is(err, policy.ErrInvalid) {
+					t.Fatalf("error %v, want ErrInvalid", err)
+				}
+			})
+		}
+	}
+}
+
+// The version covers the range files: the agent re-plans when one changes,
+// and only then.
+func TestSourceVersionFollowsRangeFiles(t *testing.T) {
+	dir := t.TempDir()
+	ranges := writeFile(t, dir, "p2p-exempt.txt", "203.0.113.0/24\n")
+	conf := writeFile(t, dir, "config.yaml", minimal+"p2p:\n  mode: enforce\n  exempt: [\"file:"+ranges+"\"]\n")
+	src := configfile.NewSource(conf)
+	load := func() string {
+		t.Helper()
+		_, v, err := src.Load()
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		return v
+	}
+	v1 := load()
+	if again := load(); again != v1 {
+		t.Fatalf("version changed without a change: %s → %s", v1, again)
+	}
+	writeFile(t, dir, "p2p-exempt.txt", "203.0.113.0/24\n198.51.100.0/24\n")
+	if v2 := load(); v2 == v1 {
+		t.Fatal("version did not change with the range file")
 	}
 }

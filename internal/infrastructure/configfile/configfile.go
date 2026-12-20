@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/lib4u/vnm/internal/domain/policy"
+	"github.com/lib4u/vnm/internal/infrastructure/listcache"
 )
 
 // Load reads and validates the policy in path.
@@ -41,56 +43,78 @@ func NewSource(path string) *Source {
 	return &Source{path: path}
 }
 
-// Load reads and validates the policy. The version is a hash of the file, so
-// the agent re-plans only when the content changes.
+// Load reads and validates the policy. The version is a hash of the file and
+// of the range files its exempt sections name, so the agent re-plans when any
+// of them changes.
 func (s *Source) Load() (policy.Config, string, error) {
 	data, err := os.ReadFile(s.path)
 	if err != nil {
 		return policy.Config{}, "", fmt.Errorf("read config: %w", err)
 	}
-	cfg, err := Parse(data)
+	cfg, included, err := parse(data, os.ReadFile)
 	if err != nil {
 		return policy.Config{}, "", err
 	}
-	sum := sha256.Sum256(data)
-	return cfg, hex.EncodeToString(sum[:]), nil
+	h := sha256.New()
+	h.Write(data)
+	for _, f := range included {
+		fmt.Fprintf(h, "\x00%s\x00%d\x00", f.path, len(f.data))
+		h.Write(f.data)
+	}
+	return cfg, hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// Parse decodes and validates a policy.
+// Parse decodes and validates a policy. The range files its exempt sections
+// name ("file:/etc/vnm/exempt.txt") are read from disk.
 func Parse(data []byte) (policy.Config, error) {
+	cfg, _, err := parse(data, os.ReadFile)
+	return cfg, err
+}
+
+// includedFile is a range file an exempt section named, as it was read.
+type includedFile struct {
+	path string
+	data []byte
+}
+
+func parse(data []byte, read func(string) ([]byte, error)) (policy.Config, []includedFile, error) {
 	var dto fileDTO
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	if err := dec.Decode(&dto); err != nil {
-		return policy.Config{}, fmt.Errorf("%w: %w", policy.ErrInvalid, err)
+		return policy.Config{}, nil, fmt.Errorf("%w: %w", policy.ErrInvalid, err)
 	}
 	// A second document would be read by nobody: it is a mistake, not a
 	// comment.
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return policy.Config{}, fmt.Errorf("%w: the file holds more than one YAML document", policy.ErrInvalid)
+		return policy.Config{}, nil, fmt.Errorf("%w: the file holds more than one YAML document", policy.ErrInvalid)
 	}
 
-	cfg, err := toDomain(dto)
+	c := converter{read: read}
+	cfg, err := c.toDomain(dto)
 	if err != nil {
-		return policy.Config{}, err
+		return policy.Config{}, nil, err
 	}
 	if err := cfg.Validate(); err != nil {
-		return policy.Config{}, err
+		return policy.Config{}, nil, err
 	}
-	return cfg, nil
+	return cfg, c.included, nil
 }
 
 // converter maps the file to the domain, collecting every malformed value.
 type converter struct {
 	errs []error
+	// read reads a range file an exempt section names.
+	read func(string) ([]byte, error)
+	// included are the range files read so far, in order.
+	included []includedFile
 }
 
 func (c *converter) fail(format string, args ...any) {
 	c.errs = append(c.errs, fmt.Errorf("%w: %s", policy.ErrInvalid, fmt.Sprintf(format, args...)))
 }
 
-func toDomain(dto fileDTO) (policy.Config, error) {
-	var c converter
+func (c *converter) toDomain(dto fileDTO) (policy.Config, error) {
 	cfg := policy.Config{
 		Version: dto.Version,
 		Mode:    c.mode(dto.Mode),
@@ -332,9 +356,18 @@ func (c *converter) addrs(where string, raw []string) []netip.Addr {
 	return out
 }
 
+// prefixes reads ranges written in the file and, for an entry
+// "file:/absolute/path", the ranges of that file — one address or range per
+// line, "#" comments allowed — so a long list stays out of the YAML. A file
+// that is missing, malformed or empty makes the config invalid: an exempt set
+// that silently lost its ranges would refuse what it was meant to spare.
 func (c *converter) prefixes(where string, raw []string) []netip.Prefix {
 	var out []netip.Prefix
 	for _, s := range raw {
+		if path, ok := strings.CutPrefix(s, "file:"); ok {
+			out = append(out, c.rangeFile(where, path)...)
+			continue
+		}
 		p, err := netip.ParsePrefix(s)
 		if err != nil {
 			c.fail("%s: range %q: %v", where, s, err)
@@ -343,6 +376,29 @@ func (c *converter) prefixes(where string, raw []string) []netip.Prefix {
 		out = append(out, p)
 	}
 	return out
+}
+
+func (c *converter) rangeFile(where, path string) []netip.Prefix {
+	if !filepath.IsAbs(path) {
+		c.fail("%s: file %q must be an absolute path", where, path)
+		return nil
+	}
+	data, err := c.read(path)
+	if err != nil {
+		c.fail("%s: %v", where, err)
+		return nil
+	}
+	ranges, err := listcache.ParseRanges(data)
+	switch {
+	case err != nil:
+		c.fail("%s: file %s: %v", where, path, err)
+		return nil
+	case len(ranges) == 0:
+		c.fail("%s: file %s holds no range", where, path)
+		return nil
+	}
+	c.included = append(c.included, includedFile{path: path, data: data})
+	return ranges
 }
 
 func (c *converter) rule(i int, r ruleDTO) policy.Rule {

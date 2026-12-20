@@ -28,7 +28,7 @@ func (c *Cache) Addresses(_ context.Context, src policy.Source, geo policy.GeoFi
 		if err != nil {
 			return nil, err
 		}
-		return parseRanges(data)
+		return ParseRanges(data)
 	default:
 		return nil, fmt.Errorf("source %q does not yield addresses", src.Value)
 	}
@@ -105,7 +105,7 @@ func parses(data []byte, f policy.Format, whole bool) error {
 	switch f {
 	case policy.FormatRanges:
 		var got []netip.Prefix
-		got, err = parseRanges(data)
+		got, err = ParseRanges(data)
 		n = len(got)
 	case policy.FormatDomains:
 		var got []string
@@ -123,10 +123,10 @@ func parses(data []byte, f policy.Format, whole bool) error {
 	return nil
 }
 
-// parseRanges reads one address or range per line; blank lines and "#"
+// ParseRanges reads one address or range per line; blank lines and "#"
 // comments are skipped. Any other line is an error: a list that half-parsed
 // would silently cover half of what it should.
-func parseRanges(data []byte) ([]netip.Prefix, error) {
+func ParseRanges(data []byte) ([]netip.Prefix, error) {
 	var out []netip.Prefix
 	err := eachLine(data, func(n int, line string) error {
 		p, err := parseRange(line)
